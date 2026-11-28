@@ -19,6 +19,8 @@
 #include "replay.h"
 #include "slhook.h"
 #include "limiter.h"
+#include "imgui.h"
+#include "menu_fonts.inc"
 
 namespace davg {
 
@@ -187,6 +189,24 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     s.configPath = G().cfgPath;
     s.statusLine = [] { return Status(); };
     s.input.chordHoldMs = c.GetInt("menu_hold_ms", 300);
+    if (c.GetStr("menu_theme", "veilguard") != "plain") {
+        // Veilguard look (reference screenshots tests 172-173, user chose it over the shared vrkit theme 2026-11-28):
+        // deep violet panel, lilac-white text, peach-copper accents, copper rules with diamond end caps and a centre
+        // notch, violet double-diamond selection marker; Marcellus / Cinzel (OFL) stand in for the game's own fonts.
+        // menu_theme = plain -> original vrkit look.
+        auto& t = s.theme;
+        t.bgTop = IM_COL32(34, 8, 66, 245); t.bgBottom = IM_COL32(14, 2, 28, 245);
+        t.text = IM_COL32(249, 239, 248, 255); t.dim = IM_COL32(167, 149, 196, 255);
+        t.accent = IM_COL32(255, 169, 135, 255); t.value = IM_COL32(236, 214, 236, 255);
+        t.selFill = IM_COL32(6, 1, 16, 170); t.warn = IM_COL32(255, 150, 110, 255);
+        t.rule = IM_COL32(206, 126, 109, 255); t.title = IM_COL32(249, 239, 248, 255);
+        t.marker = IM_COL32(140, 100, 255, 255);
+        t.rounding = 0.f; t.ruleThickness = 2.f; t.ornaments = true; t.centreHeader = true; t.selBand = true; t.upperTabs = true;
+        t.titleScale = 1.3f; t.letterSpacing = 3.f;
+        t.bodyFont = kFontMarcellus; t.bodyFontBytes = (int)sizeof(kFontMarcellus);
+        t.titleFont = kFontCinzel; t.titleFontBytes = (int)sizeof(kFontCinzel);
+        t.tabFont = kFontMarcellusSC; t.tabFontBytes = (int)sizeof(kFontMarcellusSC);
+    }
     g_ok = vrkit::menu::Init(dev, ctx, s);
     LOGI("menu: %s (Insert or hold L3+R3; %s anchored)", g_ok ? "ready" : "init FAILED", g_place.anchor ? "head" : "world");
     return g_ok;

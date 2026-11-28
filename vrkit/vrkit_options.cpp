@@ -72,6 +72,7 @@ void Options::Step(Option& o, int dir) {
     Changed(o);
 }
 void Options::Activate(Option& o) {
+    if (o.onActivate) { o.onActivate(); return; }
     if (o.type == OptType::Action) { if (o.onChange) o.onChange(); return; }
     Step(o, +1);   // bool: toggle, choice: next, number: one step up
 }

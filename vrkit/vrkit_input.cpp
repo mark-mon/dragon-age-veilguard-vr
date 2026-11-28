@@ -12,6 +12,7 @@ using GetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 struct Hooked { const wchar_t* dll; void* target; GetStateFn orig; GetStateFn origEx; void* targetEx; };
 Hooked g_mods[3] = { { L"xinput1_4.dll" }, { L"xinput1_3.dll" }, { L"xinput9_1_0.dll" } };
 GetStateFn g_read = nullptr;                // an original XInputGetState for our own polling
+bool (*g_source)(XINPUT_STATE*) = nullptr;  // optional pad source (VR controllers)
 volatile bool g_block = false, g_chordHeld = false;
 DWORD g_fakePacket[4] = {};
 
@@ -68,12 +69,15 @@ bool InstallHooks() {
     return any;
 }
 
+void SetPadSource(bool (*s)(_XINPUT_STATE*)) { g_source = s; }
+
 void SetBlocking(bool b) { if (g_block && !b) g_untilRelease = true; g_block = b; }
 
 uint32_t Poll() {
     uint32_t out = 0;
     // --- gamepad (first connected)
     XINPUT_STATE st = {}; bool pad = false;
+    if (g_source) pad = g_source(&st);
     if (g_read) for (DWORD u = 0; u < 4 && !pad; ++u) { ZeroMemory(&st, sizeof(st)); pad = g_read(u, &st) == ERROR_SUCCESS; }
     WORD b = pad ? st.Gamepad.wButtons : 0;
     float lt = pad ? st.Gamepad.bLeftTrigger / 255.f : 0.f, rt = pad ? st.Gamepad.bRightTrigger / 255.f : 0.f;

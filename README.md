@@ -49,7 +49,7 @@ everything listed in `build.sh` into a DLL with `src/exports.def`.
 | Path | Contents |
 |---|---|
 | `src/` | The mod. `fbview.cpp` (engine views and stereo poses), `replay.cpp` (left-eye post-process replay), `slhook.cpp` (Streamline / DLSS), `fovdlss.cpp` (foveated DLSS), `vrs.cpp`, `xr_host.cpp` (OpenXR), `menu.cpp` |
-| `vrkit/` | Settings menu (Dear ImGui) |
+| `vrkit/` | Settings menu (Dear ImGui), Veilguard-styled (fonts in `third_party/fonts`, SIL OFL) |
 | `third_party/` | MinHook, OpenXR headers, OpenXR loader (x64) |
 | `tools/` | Reverse-engineering helpers |
 | `FINDINGS.md` | Development notes: engine structures, every fix and test |
@@ -59,5 +59,6 @@ everything listed in `build.sh` into a DLL with `src/exports.def`.
 - [MinHook](https://github.com/TsudaKageyu/minhook) (BSD-2)
 - [OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK) (Apache-2.0)
 - [Dear ImGui](https://github.com/ocornut/imgui) (MIT)
+- Marcellus, Marcellus SC and Cinzel fonts (SIL Open Font License 1.1)
 - The foveated DLSS idea comes from [Cheeky Foveated DLSS](https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS).
   This is an independent implementation on the public NGX API.

@@ -8,6 +8,8 @@
 #pragma once
 #include <cstdint>
 
+struct _XINPUT_STATE;
+
 namespace vrkit { namespace input {
 
 enum Button : uint32_t {
@@ -31,5 +33,8 @@ void SetBlocking(bool block);   // game sees a neutral pad while true (plus unti
 // Poll once per frame. Returns newly pressed buttons (with auto-repeat for Up/Down/Left/Right when held);
 // Toggle is set when the chord was held long enough or the keyboard toggle key was pressed.
 uint32_t Poll();
+// Optional pad source (e.g. vrpad::MenuPad: VR motion controllers as a pad). While it returns true its state is
+// used instead of the XInput pad; when it returns false vrkit falls back to XInput. nullptr = XInput only.
+void SetPadSource(bool (*source)(_XINPUT_STATE* out));
 
 } } // namespace vrkit::input

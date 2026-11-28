@@ -24,6 +24,7 @@ struct Option {
     std::vector<std::string> choiceLabels;    // Choice: optional display names (same order)
     bool needsRestart = false;                // shown as "(restart)"; the value is still saved
     std::function<void()> onChange;           // apply live (called after every change)
+    std::function<void()> onActivate;         // optional: A / Enter runs this instead of the default (toggle / next / step)
     std::function<bool()> visible;            // optional: hide when this returns false
     std::string defaultText;                  // value at registration, for "reset"
 };

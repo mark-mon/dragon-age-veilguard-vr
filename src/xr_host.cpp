@@ -911,6 +911,7 @@ void UpdateImage() {
               LOGI("xr: dump pose: left eye q (%.5f %.5f %.5f %.5f) yaw %.3f deg pos (%.4f %.4f %.4f) fov L %.4f R %.4f", q0.x, q0.y, q0.z, q0.w, yaw,
                    p0.x, p0.y, p0.z, meta.eyes[0].fov.angleLeft, meta.eyes[0].fov.angleRight); }
             if (hudOk) DumpImage(hudTex, g_sc[2].fmt, -1);
+            if (vrkit::menu::IsOpen() && MenuTexture()) DumpImage(MenuTexture(), DXGI_FORMAT_R8G8B8A8_UNORM, -2);
         }
         if (dump) { DumpImage(shownTex, sc.fmt, meta.kind);
                     { const XrQuaternionf& q0 = meta.eyes[0].pose.orientation; const XrVector3f& p0 = meta.eyes[0].pose.position;
