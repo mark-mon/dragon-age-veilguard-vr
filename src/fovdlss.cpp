@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 // Foveated DLSS - see fovdlss.h. Own implementation (public NGX SDK parameter names / interface layout).
 #include <windows.h>
 #include <d3d11.h>
@@ -42,6 +45,12 @@ static unsigned GetUI(const NgxParam* p, const char* n, unsigned def = 0) {
 }
 static bool Has(const NgxParam* p, const char* n) { unsigned v; return p && Ok(p->Get(n, &v)); }
 
+// Per-quality-mode DLSS model preset hints (NGX SDK: DLAA, Quality, Balanced, Performance, UltraPerformance, UltraQuality).
+// 0 = the app did not ask, and the DLL then picks its own default model (on DLSS 4.5 that is the newest one).
+static const char* kPresetKeys[] = {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
+    "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"};
+static const unsigned kPresetGameDefault = 0, kPresetM = 13;
+
 typedef unsigned(__cdecl* PFN_Create)(ID3D12GraphicsCommandList*, unsigned, NgxParam*, NgxHandle**);
 typedef unsigned(__cdecl* PFN_Eval)(ID3D12GraphicsCommandList*, const NgxHandle*, NgxParam*, void*);
 static PFN_Create o_Create; static PFN_Eval o_Eval, o_EvalC;
@@ -66,14 +75,28 @@ static const unsigned kMVLowRes = 1u << 1;  // NVSDK_NGX_DLSS_Feature_Flags_MVLo
 
 void SetConfig(const Config& c) {
     std::lock_guard<std::mutex> l(g_mu);
-    bool changed = c.enabled != g_cfg.enabled || c.width != g_cfg.width || c.height != g_cfg.height;
+    bool changed = c.enabled != g_cfg.enabled || c.width != g_cfg.width || c.height != g_cfg.height ||
+                   c.periphTaa != g_cfg.periphTaa || c.periphDlss != g_cfg.periphDlss || c.taaJitter != g_cfg.taaJitter ||
+                   c.centrePreset != g_cfg.centrePreset;
     g_cfg = c;
-    if (changed) LOGI("fovdlss: %s, centre %.2f x %.2f of each eye", c.enabled ? "ON" : "off", c.width, c.height);
+    if (changed) LOGI("fovdlss: %s, centre %.2f x %.2f of each eye, periphery %s%s, DLSS preset %s", c.enabled ? "ON" : "off", c.width, c.height,
+                      c.periphDlss ? "DLSS" : c.periphTaa ? "TAA" : "none",
+                      c.periphTaa && !c.periphDlss && c.taaJitter ? " (jitter-corrected)" : "",
+                      c.centrePreset == kPresetGameDefault ? "game (the DLL's own default)" : c.centrePreset == kPresetM ? "M" : "forced");
+    if (changed && c.centrePreset != kPresetGameDefault && c.centrePreset != kPresetM)
+        LOGW("fovdlss: centre DLSS preset %u is not one the DLL's own default picks (user test 2026-11-25, DLSS 310.7): "
+             "J (10) and K (11) reconstruct the cropped centre badly there - anti-aliasing breaks up and ground / foliage "
+             "look wrong. Use 'game' (best) or M.", c.centrePreset);
+    if (c.enabled && !c.periphTaa && !c.periphDlss)
+        LOGW("fovdlss: outside the centre there is NO anti-aliasing (fov_dlss_periphery_taa = 0, fov_dlss_periphery = 0): "
+             "that area is a bilinear blow-up of the jittered render, so hair / thin geometry sparkles there - enable "
+             "'Periphery smoothing (TAA)' (menu: Foveated DLSS) or 'Periphery DLSS'");
 }
 void SetEyeCenter(int eye, float u, float v) { if (eye < 0 || eye > 1) return; std::lock_guard<std::mutex> l(g_mu); g_center[eye][0] = u; g_center[eye][1] = v; }
 void SetThreadEye(int eye) { t_eye = eye; }
 
 static unsigned __cdecl Hk_Create(ID3D12GraphicsCommandList* cl, unsigned feature, NgxParam* p, NgxHandle** out) {
+    if (!cl || !o_Create || !out) return 0xBAD00005u;
     unsigned r = o_Create(cl, feature, p, out);
     if (Ok(r) && out && *out) {
         std::lock_guard<std::mutex> l(g_mu);
@@ -84,6 +107,15 @@ static unsigned __cdecl Hk_Create(ID3D12GraphicsCommandList* cl, unsigned featur
         g_createOutH[(*out)->id] = GetUI(p, "OutHeight");
         LOGI("fovdlss: NGX feature %u created (handle %u, %ux%u -> %ux%u, flags %X)", feature, (*out)->id,
              GetUI(p, "Width"), GetUI(p, "Height"), GetUI(p, "OutWidth"), GetUI(p, "OutHeight"), GetUI(p, "DLSS.Feature.Create.Flags"));
+        // What the game itself asks for tells us what "game" (our preset 0) means on this DLSS DLL: 0 = nothing set, so
+        // the DLL picks its own default model - which on 310.x is NOT preset J or K (forcing those reconstructs thin
+        // geometry and foliage badly, user test 2026-11-25).
+        static std::atomic<int> s_hintLog{0};
+        if (feature == 1 && s_hintLog.fetch_add(1) < 2)
+            LOGI("fovdlss: game DLSS-SR create: preset hints DLAA/Q/B/P/UP/UQ %u/%u/%u/%u/%u/%u (0 = not set), PerfQualityValue %u",
+                 GetUI(p, kPresetKeys[0]), GetUI(p, kPresetKeys[1]), GetUI(p, kPresetKeys[2]), GetUI(p, kPresetKeys[3]),
+                 GetUI(p, kPresetKeys[4]), GetUI(p, kPresetKeys[5]), GetUI(p, "PerfQualityValue"));
+
     }
     return r;
 }
@@ -103,8 +135,9 @@ struct View { ID3D12Resource* out = nullptr; UINT w = 0, h = 0; DXGI_FORMAT fmt 
               NgxHandle* priv = nullptr; unsigned pcw = 0, pch = 0; bool failed = false;
               ID3D12Resource* pout = nullptr; NgxHandle* ph = nullptr; unsigned pw = 0, phh = 0; bool pfailed = false; unsigned ppreset = 0;
               unsigned cpreset = 0;
-              ID3D12Resource* hist[2] = {}; unsigned hw = 0, hh = 0, hcur = 0; uint64_t hframe = 0;
-              ID3D12Resource* mvc = nullptr; unsigned mvw = 0, mvh = 0; int pbx = -1, pby = -1; };   // moving crop: own MV crop, previous base   // periphery TAA history (output size)   // periphery: preset E DLAA at render size   // priv: our own DLSS feature sized for the crop
+              ID3D12Resource* hist[2] = {}; unsigned hw = 0, hh = 0, hcur = 0; uint64_t hframe = 0;   // periphery TAA history (output size)
+              ID3D12Resource* mvc = nullptr; unsigned mvw = 0, mvh = 0; int pbx = -1, pby = -1;   // moving crop: own MV crop, previous base
+              bool jhave = false; float jx = 0, jy = 0; };   // last DLSS jitter (render px) for the periphery TAA
 typedef unsigned(__cdecl* PFN_Release)(NgxHandle*);
 static PFN_Release p_Release;
 static std::unordered_map<unsigned, View> g_views;
@@ -125,6 +158,7 @@ static void FlushDead() {
 }
 
 static ID3D12Resource* PrivateOut(ID3D12GraphicsCommandList* cl, unsigned id, ID3D12Resource* gameOut, UINT w, UINT h) {
+    if (!cl || !gameOut || !w || !h) return nullptr;
     D3D12_RESOURCE_DESC gd = gameOut->GetDesc();
     View& v = g_views[id];
     if (v.out && v.w == w && v.h == h && v.fmt == gd.Format) return v.out;
@@ -143,6 +177,7 @@ static ID3D12Resource* PrivateOut(ID3D12GraphicsCommandList* cl, unsigned id, ID
     return v.out;
 }
 static void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+    if (!cl || !r) return;
     D3D12_RESOURCE_BARRIER x{}; x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; x.Transition.pResource = r;
     x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; x.Transition.StateBefore = a; x.Transition.StateAfter = b;
     cl->ResourceBarrier(1, &x);
@@ -166,7 +201,9 @@ cbuffer C : register(b0) {
     float4 inRect;                                 // colour subrect: uv scale.xy, offset.zw
     float2 renderSize; float2 mvScale;             // MV * mvScale = render pixels
     float4 mvRect;                                 // MV subrect: uv scale.xy, offset.zw
-    float blend; float3 pad;
+    float blend;
+    float2 jit;                                    // (previous - current) DLSS jitter, render pixels (see Evaluate)
+    float pad;
 };
 float3 Tm(float3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }   // tonemap-weighted blending (HDR fireflies)
 float3 Itm(float3 c) { return c / max(1e-4, 1.0 - max(c.r, max(c.g, c.b))); }
@@ -181,7 +218,10 @@ float3 Itm(float3 c) { return c / max(1e-4, 1.0 - max(c.r, max(c.g, c.b))); }
         [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) {
             float3 n = Tm(col.SampleLevel(lin, cuv + float2(x, y) * texel, 0).rgb); mn = min(mn, n); mx = max(mx, n); }
         float2 m = mv.SampleLevel(lin, uv * mvRect.xy + mvRect.zw, 0) * mvScale / renderSize;   // uv offset to the previous frame
-        float2 puv = uv + m;
+        // DLSS motion vectors do not contain the sub-pixel jitter (the resolver removes it), so the history lookup of
+        // the current (jittered) pixel has to add the jitter difference - without it the periphery never converges and
+        // thin geometry (hair) keeps a one-frame offset: soft edges / sparkle that no blend weight fixes.
+        float2 puv = uv + m + jit / renderSize;
         if ((flags & 4) && all(puv >= 0) && all(puv <= 1)) {
             float3 h = clamp(Tm(hist.SampleLevel(lin, puv, 0).rgb), mn, mx);
             c.rgb = Itm(lerp(h, Tm(c.rgb), blend));
@@ -269,6 +309,7 @@ struct CompositeArgs {
     ID3D12Resource* color; const float* inRect; ID3D12Resource* centre; ID3D12Resource* out;
     ID3D12Resource* mv; float mvRect[4]; float renderW, renderH, mvScaleX, mvScaleY;
     ID3D12Resource* histPrev; ID3D12Resource* histNext; bool histValid; bool taa; float blend;
+    float jitX, jitY;   // (previous - current) DLSS jitter in render pixels, 0 = no correction
     unsigned ox, oy, cw, ch, ow, oh, feather; bool debug;
 };
 // Records the composite on the game's command list right after the centre NGX evaluate (NGX itself changes the
@@ -307,7 +348,7 @@ static bool Composite(ID3D12GraphicsCommandList* cl, const CompositeArgs& a) {
         uint32_t k[24] = {a.ox, a.oy, a.cw, a.ch, a.ow, a.oh, a.feather,
                           (a.debug ? 1u : 0u) | (a.taa && a.mv && a.histPrev ? 2u : 0u) | (a.histValid ? 4u : 0u)};
         float f[16] = {a.inRect[0], a.inRect[1], a.inRect[2], a.inRect[3], a.renderW, a.renderH, a.mvScaleX, a.mvScaleY,
-                       a.mvRect[0], a.mvRect[1], a.mvRect[2], a.mvRect[3], a.blend, 0, 0, 0};
+                       a.mvRect[0], a.mvRect[1], a.mvRect[2], a.mvRect[3], a.blend, a.jitX, a.jitY, 0};
         memcpy(&k[8], f, sizeof(f));
         cl->SetComputeRoot32BitConstants(1, 24, k, 0);
         cl->Dispatch((a.ow + 7) / 8, (a.oh + 7) / 8, 1);
@@ -352,9 +393,8 @@ static bool MvShift(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, ID3D12Re
     return ok;
 }
 
-static const char* kPresetKeys[] = {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
-    "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"};
 static ID3D12Resource* MakeTex(ID3D12GraphicsCommandList* cl, ID3D12Resource* like, UINT w, UINT h) {
+    if (!cl || !like || !w || !h) return nullptr;
     ID3D12Device* dev = nullptr; ID3D12Resource* t = nullptr;
     if (FAILED(cl->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return nullptr;
     D3D12_RESOURCE_DESC d = like->GetDesc(); d.Width = w; d.Height = h; d.MipLevels = 1; d.DepthOrArraySize = 1;
@@ -395,7 +435,27 @@ static ID3D12Resource* Periphery(PFN_Eval orig, ID3D12GraphicsCommandList* cl, c
     return Ok(r) ? v->pout : nullptr;
 }
 
+// Per-handle DLSS jitter ("Jitter.Offset.X/Y", render pixels). DLSS motion vectors exclude the jitter (the resolver
+// re-adds it), so our periphery TAA has to shift its history lookup by (previous - current) - see the composite shader.
+// Kept up to date for every DLSS-SR evaluate, even while foveation is off, so the first TAA frame after a change still
+// pairs with the previous rendered frame. out stays (0, 0) when the parameter is missing or the fix is disabled.
+static void UpdateJitter(unsigned id, bool apply, NgxParam* p, float out[2]) {
+    float jx = 0, jy = 0;
+    if (!Ok(p->Get("Jitter.Offset.X", &jx)) || !Ok(p->Get("Jitter.Offset.Y", &jy))) return;
+    std::lock_guard<std::mutex> l(g_mu);
+    View& v = g_views[id];
+    const float pjx = v.jx, pjy = v.jy; const bool had = v.jhave;
+    if (apply && had) { out[0] = v.jx - jx; out[1] = v.jy - jy; }
+    v.jx = jx; v.jy = jy; v.jhave = true;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 3)
+        LOGI("fovdlss: DLSS jitter (%.3f %.3f), previous (%.3f %.3f) -> periphery TAA history shift (%.3f %.3f) render px",
+             jx, jy, pjx, pjy, out[0], out[1]);
+}
+
 static unsigned Evaluate(PFN_Eval orig, ID3D12GraphicsCommandList* cl, const NgxHandle* h, NgxParam* p, void* cb) {
+    if (!orig || !cl) return 0xBAD00005u;
+    if (!h || !p) { if (orig) return orig(cl, h, p, cb); return 0xBAD00005u; }
     FlushDead();
     s_eval++;
     Config cfg; float c[2] = {0.5f, 0.5f}; unsigned feature = 0, flags = 0; bool known = false;
@@ -412,6 +472,9 @@ static unsigned Evaluate(PFN_Eval orig, ID3D12GraphicsCommandList* cl, const Ngx
         if (!hh) hh = GetUI(p, "Height");
         g_lastRW = w; g_lastRH = hh;
     }
+    // Sub-pixel jitter of this evaluate, for the periphery TAA (kept up to date even while foveation is off).
+    float jd[2] = {0, 0};
+    if (sr && p) UpdateJitter(h->id, cfg.taaJitter, p, jd);
     if (!cfg.enabled || !sr || !p || !h) { if (cfg.enabled && !sr) s_skipped++; return orig(cl, h, p, cb); }
     unsigned outW = GetUI(p, "OutWidth"), outH = GetUI(p, "OutHeight");
     {
@@ -523,19 +586,25 @@ static unsigned Evaluate(PFN_Eval orig, ID3D12GraphicsCommandList* cl, const Ngx
         p->Get("MotionVectors", &mvt);
         float inRect[4] = {1, 1, 0, 0};
         if (color) { D3D12_RESOURCE_DESC cd = color->GetDesc();
-            inRect[0] = (float)rw / (float)cd.Width; inRect[1] = (float)rh / (float)cd.Height;
-            inRect[2] = (float)saved[0][0] / (float)cd.Width; inRect[3] = (float)saved[0][1] / (float)cd.Height; }
+            if (cd.Width > 0 && cd.Height > 0) {
+                inRect[0] = (float)rw / (float)cd.Width; inRect[1] = (float)rh / (float)cd.Height;
+                inRect[2] = (float)saved[0][0] / (float)cd.Width; inRect[3] = (float)saved[0][1] / (float)cd.Height;
+            }
+        }
         if (periph) Barrier(cl, periph, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         unsigned feather = (unsigned)(std::min(ow, oh) * 0.08f);
         CompositeArgs ca{};
         ca.color = periph ? periph : color; ca.inRect = inRect; ca.centre = priv; ca.out = gameOut;
         ca.mv = mvt; ca.renderW = (float)rw; ca.renderH = (float)rh;
         float sxm = 1, sym = 1; p->Get("MV.Scale.X", &sxm); p->Get("MV.Scale.Y", &sym); ca.mvScaleX = sxm; ca.mvScaleY = sym;
-        if (mvt) { D3D12_RESOURCE_DESC md = mvt->GetDesc(); float mw = mvLow ? (float)rw : (float)outW, mh = mvLow ? (float)rh : (float)outH;
+        if (mvt) { D3D12_RESOURCE_DESC md = mvt->GetDesc(); if (md.Width > 0 && md.Height > 0) {
+            float mw = mvLow ? (float)rw : (float)outW, mh = mvLow ? (float)rh : (float)outH;
             ca.mvRect[0] = mw / (float)md.Width; ca.mvRect[1] = mh / (float)md.Height;
             ca.mvRect[2] = (float)saved[4][0] / (float)md.Width; ca.mvRect[3] = (float)saved[4][1] / (float)md.Height;
-            if (!mvLow) { ca.mvScaleX *= (float)rw / outW; ca.mvScaleY *= (float)rh / outH; } }   // high-res MVs: output pixels -> render pixels
+            if (!mvLow) { ca.mvScaleX *= (float)rw / outW; ca.mvScaleY *= (float)rh / outH; }
+        }}   // high-res MVs: output pixels -> render pixels
         ca.taa = cfg.periphTaa && !periph; ca.blend = cfg.taaBlend;
+        ca.jitX = jd[0]; ca.jitY = jd[1];   // 0 when fov_dlss_taa_jitter = 0
         if (ca.taa) {
             std::lock_guard<std::mutex> l(g_mu);
             View& v = g_views[h->id];

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // vrkit - renderer-independent part of the in-game settings menu (used by the D3D11 and D3D9 backends).
 // Owns the ImGui context, input handling (open/close, navigation) and the menu layout. A backend creates its
 // device objects, calls InitImGui once, and each frame: UpdateInput(); if open: <backend>_NewFrame(), BuildFrame(),

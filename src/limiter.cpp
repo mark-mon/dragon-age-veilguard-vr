@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Frame limiter tied to the headset: holds the game to exactly (headset refresh / game_fps_divider) by waiting in the
 // game's Present. A steady 1/2 or 1/3 cadence is what frame generators (OFXR-Bridge 2x/3x, SteamVR motion smoothing)
 // expect; the game wandering between 50 and 60 fps on a 90 Hz headset fits none of them.

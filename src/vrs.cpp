@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Foveated rendering: D3D12 VRS tier 2 shading-rate image on the game's scene passes. See vrs.h.
 #include <windows.h>
 #include <d3d12.h>

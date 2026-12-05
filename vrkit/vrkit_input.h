@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // vrkit - controller / keyboard input for the in-game menu.
 //  - Reads the gamepad through XInput (through the original functions, so it still works while the game's
 //    view of the pad is blocked) and the keyboard through GetAsyncKeyState.

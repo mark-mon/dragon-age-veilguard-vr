@@ -1,5 +1,24 @@
 build_dist*/
 dist*/
+build/
+build_*/
+build-cmake/
+out/
 *.obj
 *.pdb
 __pycache__/
+
+# Visual Studio / CMake user state
+.vs/
+CppProperties.json
+CMakeUserPresets.json
+
+# runtime output written next to the game (kept out of the history: logs, frame dumps, signature cache)
+*.log
+DAVGVR/
+offsets.txt
+
+# captured game frames / screenshots
+*.bmp
+previews*/
+

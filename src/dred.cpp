@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // D3D12 Device Removed Extended Data (DRED): breadcrumbs + page fault info, logged when the device is removed.
 // Enabled before any D3D12 device is created. config dred = 1 (default OFF since 2026-10-30: the user's 5090 bluescreened
 // with it forced on; it changes how the driver tracks every allocation - turn it on only to diagnose a device removal).

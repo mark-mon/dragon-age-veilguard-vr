@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 #pragma once
 // Foveated DLSS (game-independent; candidate for sharedtools\foveated_dlss).
 // Hooks the NGX DLSS-SR evaluate under Streamline / the game (_nvngx.dll exports) and restricts the game's own DLSS
@@ -14,6 +17,7 @@ struct Config {
     unsigned periphPreset = 5;   // NGX render preset for the periphery feature (1 = A ... 5 = E, 10 = J, 11 = K, 13 = M)
     unsigned centrePreset = 0;
     bool periphTaa = true;    // periphery (raw input colour) stabilised by our own TAA
+    bool taaJitter = true;    // reproject the periphery TAA with the DLSS sub-pixel jitter (MVs exclude it - see fovdlss.cpp)
     float taaBlend = 0.1f;    // weight of the new frame   // 0 = the game's preset   // periphery through a cheap preset-E DLAA pass (false: plain bilinear of the input colour)
 };
 

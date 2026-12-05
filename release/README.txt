@@ -1,4 +1,4 @@
-Dragon Age: The Veilguard VR (DAVGVR) - version 1.0.3 (2026-11-28)
+Dragon Age: The Veilguard VR (DAVGVR) - version 1.0.4 (2026-12-05)
 ==================================================================
 Native stereo VR for Dragon Age: The Veilguard (Steam, D3D12) through OpenXR: two real engine views per frame
 (true 3D, not a flat screen), head tracking, the HUD on its own panel, an in-headset settings menu, and foveated
@@ -9,6 +9,8 @@ REQUIREMENTS
 - In the game's graphics settings:
     Upscaling: DLSS (recommended). FSR / XeSS also give stereo; "no upscaler" (native) does NOT give stereo.
     Frame generation: OFF.   Display mode: windowed or borderless (the mod resizes the window to the VR size).
+    Post Processing: Low. Medium / High / Ultra can make the left eye white in gameplay and the UI, and use much more VRAM.
+    Depth of Field: OFF.   Motion Blur: OFF.   Vignette: OFF.
 - Use DLSS Swapper to swap in a DLSS 4.5 DLL, because the game's included 3.7 DLL makes the right eye jaggy.
   (davgvr.log shows the DLSS version in use.)
 
@@ -32,7 +34,14 @@ MENU HIGHLIGHTS
   each eye (centre width / height, default 0.6), the periphery gets a cheap upscale + temporal smoothing. Big GPU saving, hard to notice in the headset.
   "Centre follows: Eye tracking" uses OpenXR eye tracking (XR_EXT_eye_gaze_interaction) on headsets that offer it.
   "Show centre border" draws the centre region in red.
+  Keep "Periphery smoothing (TAA)" ON (it is the only antialiasing outside the centre; "Periphery new-frame blend"
+  and "Periphery jitter fix" tune it), and "Centre DLSS preset" (game / J / K / M) if hair or foliage shimmers.
 - Foveated DLSS > VRS foveated rendering: experimental, small gain (coarser shading toward the edges).
+- View > Camera closer (m) / Camera up (m) / Camera right (m), default 0: moves the render camera in the game
+  camera's own frame, in game metres. 1.0 - 2.0 pulls the third-person camera towards the character; ~2.2 puts it at
+  the head, i.e. a first-person view (the head / hair mesh is then in front of the eye and your body is visible when
+  you look down). The game keeps its own camera for aiming, interaction and cutscene framing, so large values put the
+  reticle / interaction rays off what you see, and cutscene cameras get the same shift.
 - HUD: panel size / distance / height, world- or head-anchored. Cutscene letterbox bars are removed from the panel.
 - Frame pacing "Game" (default) lets SteamVR reprojection / motion smoothing work at the game's real frame rate;
   Frame limit (refresh / N, default 2) gives a steady cadence for frame generation tools.
@@ -40,6 +49,7 @@ MENU HIGHLIGHTS
 DEFAULT SETTINGS (what you get without changing anything; all are in the menu and in config.txt)
   View      Mode: Stereo (3D)                 World scale: 1.00 (life size)
             Level camera: on                  Pose latency: 1 frame          Swap eyes: off
+            Camera closer / up / right: 0 m (the game's own camera)
   HUD       HUD on its own panel: on          Panel: 1.40 m wide, 1.50 m away, 0.05 m below eye level, world-anchored
   Display   Render resolution: auto (headset's per-eye size)                 Render scale: 1.00
             Frame pacing: Game (real fps)     Frame limit: 2 (= 45 fps @ 90 Hz)   Per-eye DLSS: on
@@ -53,6 +63,10 @@ DEFAULT SETTINGS (what you get without changing anything; all are in the menu an
   Debug     Effects crash guard: on
   (Upgrading from a test build? Delete config.txt once to get these defaults - an existing file is kept.)
 
+1.0.4: crash, DLSS-failure and periphery fixes contributed by Indath; a second left-eye replay engine to try
+(Debug > Left-eye replay engine: Classic / v2, restart needed) - v2 may help with a white or stale left eye at high
+render sizes or after menus. Report which one works better for you.
+
 RECOMMENDED SETUP: N/2 + OFXR-BRIDGE (the defaults are set up for this)
 This game is far too heavy for a native 90 fps in VR (two full views per frame). What plays well:
 - Frame limit 2: the game runs at exactly half the headset refresh (45 fps at 90 Hz) with a steady cadence.
@@ -65,6 +79,9 @@ This game is far too heavy for a native 90 fps in VR (two full views per frame).
 - Changing the Frame limit while playing once crashed the game - set it before loading a save.
 
 KNOWN ISSUES / CAVEATS
+- POST PROCESSING MUST STAY ON LOW. At Medium or above the left eye can turn white in both the UI and gameplay, and
+  VRAM use rises sharply. The mod replays the game's own final post-processing chain for the left eye; the game has
+  no supported "off" level, so Low (plus Depth of Field / Motion Blur / Vignette off) is the intended setting.
 - TOO HIGH A RENDER RESOLUTION CAN BREAK THE STEREO EFFECT. Above roughly 4300 pixels of height per eye (e.g. render
   scale 1.3 on a ~3400 px-tall headset) the left eye's picture comes out shifted and the 3D effect falls apart.
   If the depth looks wrong or one eye looks offset / smeared at the edge, LOWER the render scale (1.25 was fine
@@ -93,3 +110,22 @@ times" and VR falls back to head-tracked mono (or the view hooks stay off) inste
 
 LOGS / BUG REPORTS
 davgvr.log in the game folder (plus anything in the DAVGVR folder after a "Debug > Dump ..." menu action).
+
+LICENCE AND SOURCE CODE
+Dragon Age: The Veilguard VR is free software under the GNU General Public License, version 3.0 (GPL-3.0).
+    Dragon Age: The Veilguard VR (DAVGVR)
+    Copyright (C) 2026 mark-mon
+    Includes changes Copyright (C) 2026 Indath (https://github.com/Indath/dragon-age-veilguard-vr)
+- The full licence text is in LICENSE in this zip and in the source repository.
+- The complete source code of this build is the matching release tag (vX.Y.Z) at
+  https://github.com/mark-mon/dragon-age-veilguard-vr   (build.sh, build_msvc.cmd or CMake - see README.md).
+- Bundled third-party code and assets:
+    MinHook - BSD 2-Clause, Copyright (C) 2009-2017 Tsuda Kageyu (and the Hacker Disassembler Engine,
+              Copyright (c) 2008-2009 Vyacheslav Patkov), built into version.dll.
+    OpenXR loader - Apache License 2.0, Copyright (c) The Khronos Group Inc. (openxr_loader.dll).
+    Dear ImGui - MIT, Copyright (c) 2014-2024 Omar Cornut, built into version.dll.
+    Marcellus, Marcellus SC and Cinzel fonts - SIL Open Font License 1.1, embedded in version.dll.
+  The licence texts are in THIRD_PARTY_NOTICES.md and in the licenses folder of this zip.
+- No game files are included. Dragon Age: The Veilguard is a trademark of Electronic Arts Inc. This is an
+  unofficial fan mod; it is not affiliated with or endorsed by EA or BioWare.
+

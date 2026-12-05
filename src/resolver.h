@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 #pragma once
 // Update-proof game addresses: byte signatures (wildcards) scanned in the exe's executable sections at start-up,
 // cached per exe build in DAVGVR\offsets.txt (after the SWTOR VR resolver). A signature must match exactly once.

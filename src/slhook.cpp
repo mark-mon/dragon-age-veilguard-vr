@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 // Streamline (NVIDIA SL 2.x) hooks: one DLSS context (viewport) per eye.
 //
 // The game evaluates DLSS once per engine view, always on viewport 0, so with two views (stereo) both eyes share one
@@ -17,6 +20,7 @@
 #include "vrs.h"
 #include "gameguards.h"
 #include "replay.h"
+#include "globals.h"
 #include "log.h"
 #include "../third_party/minhook/include/MinHook.h"
 
@@ -30,6 +34,15 @@ struct SlResource { SlBase base; uint32_t type; void* native; void* memory; void
 struct SlResourceTag { SlBase base; SlResource* resource; uint32_t bufferType; uint32_t lifecycle; const void* extent; };
 enum { kBufferTypeScalingOutputColor = 4 };
 enum { kFeatureDLSS = 0 };
+// Only the codes seen in the 2026-11-25 logs need naming. 39 is a warning, not a broken viewport: the DLSS call was
+// refused because the process is out of VRAM, which is why changing a post-processing setting could make it disappear.
+static const char* SlResultText(int r) {
+    switch (r) {
+        case 20: return "eErrorMissingInputParameter";
+        case 39: return "eWarnOutOfVRAM";
+        default: return "";
+    }
+}
 
 typedef int(__cdecl* PFN_slSetTag)(const SlViewport& vp, const SlResourceTag* tags, uint32_t n, void* cmd);
 typedef int(__cdecl* PFN_slSetConstants)(const void* consts, const void* frame, const SlViewport& vp);
@@ -47,6 +60,17 @@ static thread_local int t_nextEye = 0;     // eye of the next tag group on this 
 static SlGuid g_vpType{}; static bool g_vpTypeKnown = false;
 static std::vector<uint8_t> g_lastOptions;               // last DLSS options the game set (copied for viewport 1)
 static std::atomic<bool> g_vp1Options{false};
+// Right-eye evaluate failures (2026-11-25): counted, reported every 10 s and used to rebuild the viewport's state.
+// A persistent failure means that view gets no DLSS (slower + aliased), so after a sustained streak per-eye DLSS is
+// switched off (the game's own single instance takes over - the right eye may ghost) and retried later with backoff.
+static std::atomic<uint64_t> s_evalFail{0}, s_evalFailWin{0};
+static std::atomic<uint64_t> s_evalFailGame{0}, s_evalFailGameWin{0};   // the game's own (unremapped) DLSS evaluates
+static std::atomic<bool> g_vp1Resync{false};
+static std::atomic<uint32_t> s_lastResyncTick{0};
+static std::atomic<uint32_t> s_lastOomLog{0};
+static std::atomic<int> s_failStreak{0}, s_fallbackLevel{0};
+static std::atomic<uint32_t> s_fallbackUntil{0}, s_reenabledTick{0};
+static std::atomic<bool> g_fallback{true};      // per_eye_dlss_fallback (config, default on)
 static std::atomic<int> g_logLeft{40};
 static std::atomic<int> g_constLog{0};
 static std::atomic<uint64_t> s_tokPairs{0}, s_tokOdd{0}, s_evOdd{0}, s_evPairs{0};   // frame tokens with exactly 2 SetConstants / evaluates vs other counts
@@ -128,7 +152,7 @@ static int __cdecl Hk_SetTag(const SlViewport& vp, const SlResourceTag* tags, ui
     t_eye = g_nextTagEye.load();
     if (t_grpEye >= 0 && t_eye != t_grpEye && !t_grpSplitCounted) { s_grpSplit++; t_grpSplitCounted = true; }   // this group's tags went to both viewports
     for (uint32_t i = 0; i < n && tags; i++)
-        if (tags[i].bufferType == kBufferTypeScalingOutputColor && tags[i].resource) {
+        if (tags[i].bufferType == kBufferTypeScalingOutputColor && tags[i].resource && tags[i].resource->native) {
             if (!(g_tagRouting.load() == 1 && g_enabled.load() && vp.value == 0)) {   // hold a reference: the evaluate may name it after the engine dropped it (scene change)
                 IUnknown* nu = (IUnknown*)tags[i].resource->native;
                 nu->AddRef();
@@ -149,7 +173,7 @@ static int __cdecl Hk_SetTag(const SlViewport& vp, const SlResourceTag* tags, ui
     }
     if (perType && tags && n <= 64) {
         for (uint32_t i = 0; i < n; i++)
-            if (tags[i].bufferType == kBufferTypeScalingOutputColor && tags[i].resource) {   // the per-eye output follows its tag's eye
+            if (tags[i].bufferType == kBufferTypeScalingOutputColor && tags[i].resource && tags[i].resource->native) {   // the per-eye output follows its tag's eye
                 IUnknown* nu = (IUnknown*)tags[i].resource->native; nu->AddRef();
                 IUnknown* old = (IUnknown*)g_lastOutEye[eyes[i] & 1].exchange(nu);
                 if (old) old->Release();
@@ -182,6 +206,7 @@ void SlHookSetTagRouting(int mode) {
     if (g_tagRouting.exchange(mode) != mode) LOGI("sl: DLSS tag routing %s", mode == 1 ? "per buffer type" : "call order");
 }
 static int __cdecl Hk_SetConstants(const void* c, const void* frame, const SlViewport& vp) {
+    if (!c) return o_SetConstants(c, frame, vp);
     Note(vp);
     if (g_seqLog.load() > 0) { g_seqLog--; LOGI("slseq: SetConstants vp %u token %p thread %lu", vp.value, frame, GetCurrentThreadId()); }
     if (g_constLog.load() > 0) {
@@ -238,6 +263,7 @@ static int __cdecl Hk_SetConstants(const void* c, const void* frame, const SlVie
     return o_SetConstants(c, frame, vp);
 }
 static int __cdecl Hk_Evaluate(uint32_t feature, const void* frame, const SlBase** inputs, uint32_t n, void* cmd) {
+    if (!frame && n > 0) return o_Evaluate(feature, frame, inputs, n, cmd);
     int eye = t_eye;
     if (feature == kFeatureDLSS) LogDlssDll();
     if (feature == kFeatureDLSS) {   // the views evaluate in order (left, right) with the same frame token, possibly on different threads
@@ -281,14 +307,46 @@ static int __cdecl Hk_Evaluate(uint32_t feature, const void* frame, const SlBase
         if (!b || (g_vpTypeKnown && memcmp(&b->type, &g_vpType, sizeof(SlGuid)) == 0)) continue;
     }
     if (g_logLeft.load() > 0) { g_logLeft--; LOGI("sl: slEvaluateFeature feature %u n %u eye %d (thread %lu)", feature, n, eye, GetCurrentThreadId()); }
-    if (!g_enabled.load() || feature != kFeatureDLSS || eye != 1 || !g_vpTypeKnown) return o_Evaluate(feature, frame, inputs, n, cmd);
-    // Make sure viewport 1 has DLSS options before its first evaluate.
+    // Sustained right-eye failures: hand DLSS back to the game's own single instance for a while (see below), then retry.
+    if (!g_enabled.load() && feature == kFeatureDLSS) {
+        uint32_t until = s_fallbackUntil.load();
+        if (until && GetTickCount() > until) {
+            s_fallbackUntil = 0; s_failStreak = 0; s_reenabledTick = GetTickCount();
+            SlHookEnable(true);
+            LOGI("sl: per-eye DLSS back on (retrying viewport 1)");
+        }
+    }
+    if (!g_enabled.load() || feature != kFeatureDLSS || eye != 1 || !g_vpTypeKnown) {
+        int r = o_Evaluate(feature, frame, inputs, n, cmd);
+        // The game's own DLSS can fail too (VRAM pressure, driver): count it, otherwise a shared failure looks like ours.
+        if (feature == kFeatureDLSS && r != 0) {
+            uint64_t g = s_evalFailGame.fetch_add(1) + 1; s_evalFailGameWin++;
+            ReplayNoteDlssFailed(cmd, eye);   // ReplayNoteDlss recorded this output before the call
+            if (r == 39) ReplayNoteVramPressure();
+            if (g <= 10 || (g % 500) == 0) {
+                const char* name = SlResultText(r);
+                if (*name) LOGW("sl: the game's own slEvaluateFeature -> %d %s (%llu since start)", r, name, g);
+                else LOGW("sl: the game's own slEvaluateFeature -> %d (%llu since start)", r, g);
+            }
+        }
+        return r;
+    }
+    // Make sure viewport 1 has DLSS options before its first evaluate - and again after a failed one: the options copy
+    // plus a clean tag-routing state is what the output-size reset does, and it is the cheap way to get the right eye's
+    // DLSS back after Streamline rejected an evaluate.
+    if (g_vp1Resync.exchange(false)) {
+        g_vp1Options = false;
+        for (auto& c : g_typeCnt) c = 0;
+        g_nextTagEye = 0;
+        LOGW("sl: re-applying the right eye's DLSS options after a failed evaluate");
+    }
     if (!g_vp1Options.load() && o_DLSSSetOptions && !g_lastOptions.empty()) {
         SlViewport v1{}; v1.base.type = g_vpType; v1.base.version = 1; v1.value = 1;
         int r = o_DLSSSetOptions(v1, g_lastOptions.data());
         g_vp1Options = true;
         LOGI("sl: DLSS options applied to viewport 1 (result %d)", r);
     }
+    if (!inputs && n > 0) return o_Evaluate(feature, frame, inputs, n, cmd);
     std::vector<const SlBase*> in(inputs, inputs + n);
     SlViewport v1{};
     bool replaced = false;
@@ -300,7 +358,52 @@ static int __cdecl Hk_Evaluate(uint32_t feature, const void* frame, const SlBase
     if (!replaced) return o_Evaluate(feature, frame, inputs, n, cmd);
     s_evalRemapped++;
     int r = o_Evaluate(feature, frame, in.data(), n, cmd);
-    if (g_errLog.load() > 0 && (r != 0 || s_evalRemapped.load() < 3)) { g_errLog--; LOGW("sl: slEvaluateFeature(vp 1) -> %d", r); }
+    // Do not retry a failed evaluate on viewport 0: that evaluates the same frame twice and can corrupt DLSS history.
+    // A failed right-eye evaluate means the second view gets no DLSS result for that frame (slower and aliased). Rebuild
+    // the viewport's state at most once a second - re-applying it for every failing frame (4406 times in the 2026-11-25
+    // log) only added option copies and log I/O - and if it keeps failing, fall back to the game's own DLSS instance.
+    if (r != 0) {
+        ReplayNoteDlssFailed(cmd, 1);   // ReplayNoteDlss recorded this output before the call
+        uint64_t f = s_evalFail.fetch_add(1) + 1; s_evalFailWin++;
+        uint32_t now = GetTickCount();
+        if (r == 39) {
+            // Not a viewport-state problem: Streamline refused to run DLSS because the device is out of VRAM. Re-applying
+            // options only churns; retire snapshots the current frame graph no longer uses and let the next frame retry.
+            ReplayNoteVramPressure();
+            uint32_t last = s_lastOomLog.load();
+            if (now - last > 1000 && s_lastOomLog.compare_exchange_strong(last, now)) {
+                LOGW("sl: slEvaluateFeature(vp 1) -> 39 eWarnOutOfVRAM (%llu since start) - replay snapshots will be retired; "
+                     "lower the render size if this repeats", f);
+            }
+        } else {
+            uint32_t last = s_lastResyncTick.load();
+            if (now - last > 1000 && s_lastResyncTick.compare_exchange_strong(last, now)) {
+                g_vp1Resync = true;
+                const char* name = SlResultText(r);
+                if (*name) LOGW("sl: slEvaluateFeature(vp 1) -> %d %s (%llu since start) - rebuilding the right eye's DLSS state", r, name, f);
+                else LOGW("sl: slEvaluateFeature(vp 1) -> %d (%llu since start) - rebuilding the right eye's DLSS state", r, f);
+            } else if (f <= 20 || (f % 500) == 0) {
+                const char* name = SlResultText(r);
+                if (*name) LOGW("sl: slEvaluateFeature(vp 1) -> %d %s (%llu since start)", r, name, f);
+                else LOGW("sl: slEvaluateFeature(vp 1) -> %d (%llu since start)", r, f);
+            }
+        }
+        int streak = s_failStreak.fetch_add(1) + 1;
+        if (g_fallback.load() && streak == 30 && g_enabled.load()) {
+            int lvl = s_fallbackLevel.fetch_add(1) + 1;
+            static const uint32_t kHold[5] = {20000, 60000, 120000, 300000, 600000};
+            uint32_t ms = kHold[lvl > 5 ? 4 : lvl - 1];
+            s_fallbackUntil = GetTickCount() + ms;
+            SlHookEnable(false);
+            LOGW("sl: right-eye DLSS failed %d times in a row - per-eye DLSS OFF for %lu s (the game's own DLSS takes over; "
+                 "the right eye may ghost). Lower the render size, or set per_eye_dlss_fallback = 0 to keep per-eye DLSS.",
+                 streak, (unsigned long)(ms / 1000));
+        }
+    } else {
+        if (s_failStreak.exchange(0)) { }
+        uint32_t rt = s_reenabledTick.load();
+        if (rt && GetTickCount() - rt > 10000) s_fallbackLevel = 0;   // a retry that held for 10 s resets the backoff
+    }
     return r;
 }
 // Which DLSS the game really runs (2026-11-04: the user's jaggy right eye was a 3.7 nvngx_dlss.dll left in the game
@@ -379,8 +482,12 @@ void SlHookReport() {
     fovdlss::Report();
     vrs::Report();
     davg::GameGuardsReport();
-    LOGI("sl: right eye on viewport 1: %llu tags, %llu constants, %llu evaluates (since start)", (unsigned long long)s_remapped.load(),
-         (unsigned long long)s_constRemapped.load(), (unsigned long long)s_evalRemapped.load());
+    LOGI("sl: right eye on viewport 1: %llu tags, %llu constants, %llu evaluates (since start), %llu failed evaluates (10 s) / %llu total | "
+         "the game's own evaluates failed %llu (10 s) / %llu total%s",
+         (unsigned long long)s_remapped.load(), (unsigned long long)s_constRemapped.load(), (unsigned long long)s_evalRemapped.load(),
+         (unsigned long long)s_evalFailWin.exchange(0), (unsigned long long)s_evalFail.load(),
+         (unsigned long long)s_evalFailGameWin.exchange(0), (unsigned long long)s_evalFailGame.load(),
+         g_enabled.load() ? "" : " | per-eye DLSS is OFF (fallback)");
     LOGI("sl: DLSS tag groups %llu, SPLIT between the eyes' viewports %llu, evaluated on the other eye than they were tagged for %llu | depth texture changed eye %llu (10 s)",
          (unsigned long long)s_grpByOrder.exchange(0), (unsigned long long)s_grpSplit.exchange(0), (unsigned long long)s_evalFlip.exchange(0),
          (unsigned long long)s_depthRelearn.exchange(0)); s_grpByDepth = 0;
@@ -400,6 +507,8 @@ void SlHookLogConstants(int n) { g_seqLog = n * 4; g_constLog = n * 2; }
 bool SlHookInstall() {
     HMODULE m = GetModuleHandleW(L"sl.interposer.dll");
     if (!m) { LOGW("sl: sl.interposer.dll not loaded - per-eye DLSS unavailable"); return false; }
+    g_fallback = G().cfg.GetBool("per_eye_dlss_fallback", true);
+    if (!g_fallback) LOGI("sl: per-eye DLSS fallback off (per_eye_dlss_fallback = 0)");
     struct H { const char* name; void* det; void** orig; } hs[] = {
         {"slSetTag", (void*)Hk_SetTag, (void**)&o_SetTag},
         {"slSetConstants", (void*)Hk_SetConstants, (void**)&o_SetConstants},

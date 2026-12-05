@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // vrkit - where the settings menu panel appears in the headset (OpenXR quad layer), and the menu options that
 // let the player change it. Header-only. Placement + AddPlacementOptions need only vrkit_options.h, so a config
 // header can hold a Placement; QuadPlacer is available when openxr.h is included before this header.

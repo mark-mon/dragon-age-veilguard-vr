@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Logs every DLL the process loads (name, base, size, time since our load) through the loader's
 // DLL notification callback. Useful to see what the game, Streamline and overlays load and when.
 #include <windows.h>

@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE.
+//
 // xr_host: OpenXR output for D3D12 games (see xr_host.h for the design).
-// Structure ported from the Star Ocean Divine Force mod (so6vr/src/xr_runtime.cpp, D3D11 + keyed mutexes),
-// with the hand-off rebuilt for a D3D12 producer (shared NT-handle textures + shared fences).
+// Structure ported (upstream) from the Star Ocean Divine Force VR mod (so6vr/src/xr_runtime.cpp, D3D11 + keyed
+// mutexes), with the hand-off rebuilt for a D3D12 producer (shared NT-handle textures + shared fences).
+// Fork changes 2026-11/12: game-view / camera-fixed HUD anchors (hud_anchor 2/3 via FbViewHudPose*), HUD re-anchor
+// after a recentre, and the mono-left fallback. See THIRD_PARTY_NOTICES.md (statement of changes) and FINDINGS.md.
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
@@ -12,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include "xr_host.h"
+#include "fbview.h"
 #include "fovdlss.h"
 #include "vrs.h"
 #include "menu.h"
@@ -55,6 +61,7 @@ std::atomic<int64_t> g_lastWaitQpc{0};   // when the last xrWaitFrame returned (
 std::atomic<float> c_hudDistance{1.5f}, c_hudWidth{1.4f}, c_hudHeight{-0.05f};
 std::atomic<int>   c_hudAnchor{0};          // 0 world (recentred reference), 1 head
 std::atomic<bool>  c_hudPremul{true}, c_hudVisible{true};
+std::atomic<bool>  c_monoLeft{false};      // fallback: copy the right eye image to both eyes
 static bool g_poseSbs = false;
 constexpr int kMonoHoldFrames = 10;   // frames without a pose before falling back to the flat screen
 
@@ -705,6 +712,7 @@ void DoRecenter(XrTime t) {
     XrVector3f pos{(v[0].pose.position.x + v[1].pose.position.x) * 0.5f, (v[0].pose.position.y + v[1].pose.position.y) * 0.5f,
                    (v[0].pose.position.z + v[1].pose.position.z) * 0.5f};
     { std::lock_guard<std::mutex> l(g_refMutex); g_refYaw = yaw; g_refPos = pos; }
+    FbViewResetHudAnchor();   // the room frame moved: re-anchor the camera-fixed HUD on the next frame
     LOGI("xr: recentred (yaw %.1f deg, head %.2f %.2f %.2f)", yaw * 57.29578f, pos.x, pos.y, pos.z);
 }
 
@@ -1019,7 +1027,8 @@ void SubmitOneFrame() {
             layerCount = 1;
             s_xrLayers++;
             if (kind == kStereo && g_shown.hud && g_sc[2].sc && g_sc[2].hasImage && c_hudVisible.load()) {
-                bool head = c_hudAnchor.load() == 1 && g_viewSpace;
+                const int anchor = c_hudAnchor.load();
+                bool head = anchor == 1 && g_viewSpace;
                 hudQuad.space = head ? g_viewSpace : g_space;
                 hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
                                      (c_hudPremul.load() ? 0 : XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
@@ -1027,14 +1036,28 @@ void SubmitOneFrame() {
                 hudQuad.subImage.swapchain = g_sc[2].sc;
                 hudQuad.subImage.imageRect = {{0, 0}, {(int32_t)g_sc[2].w, (int32_t)g_sc[2].h}};
                 XrPosef p; p.orientation = {0, 0, 0, 1}; p.position = {0.0f, c_hudHeight.load(), -c_hudDistance.load()};
+                bool gameAnchor = false;
+                if (anchor == 2 || anchor == 3) {   // experimental: game-view / camera-fixed HUD
+                    float hp[3], hq[4];
+                    bool ok = anchor == 3 ? FbViewHudPoseBase(c_hudDistance.load(), c_hudHeight.load(), 0.0f, hp, hq)
+                                          : FbViewHudPose(c_hudDistance.load(), c_hudHeight.load(), 0.0f, hp, hq);
+                    if (ok) {
+                        p.position = {hp[0], hp[1], hp[2]}; p.orientation = {hq[0], hq[1], hq[2], hq[3]}; gameAnchor = true;
+                    }
+                }
                 if (head) hudQuad.pose = p;
                 else { float yaw; XrVector3f ref; GetRef(yaw, ref); hudQuad.pose = FromRef(p, yaw, ref); }
                 float w = c_hudWidth.load();
                 hudQuad.size = {w, w * float(g_sc[2].h) / float(g_sc[2].w)};
                 layers[1] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hudQuad);
                 layerCount = 2;
-                static bool loggedHud = false;
-                if (!loggedHud) { loggedHud = true; LOGI("xr: HUD layer on (%ux%u, %s anchored)", g_sc[2].w, g_sc[2].h, head ? "head" : "world"); }
+                static int anchoredLog = -1;
+                int kind = gameAnchor ? (anchor == 3 ? 4 : 3) : anchor;
+                if (anchoredLog != kind) {
+                    anchoredLog = kind;
+                    LOGI("xr: HUD layer on (%ux%u, %s anchored)", g_sc[2].w, g_sc[2].h,
+                         anchor == 3 ? "game camera (fixed)" : gameAnchor ? "game view (camera-relative)" : head ? "head" : "world");
+                }
             }
             if (kind != lastKind) {
                 lastKind = kind;
@@ -1301,8 +1324,11 @@ void XrHostApplyConfig() {
     c_hudDistance = c.GetFloat("hud_distance", 1.5f);
     c_hudWidth = c.GetFloat("hud_width", 1.4f);
     c_hudHeight = c.GetFloat("hud_height", -0.05f);
-    c_hudAnchor = c.GetStr("hud_anchor", "world") == "head" ? 1 : 0;
+    std::string ha = c.GetStr("hud_anchor", "world");
+    c_hudAnchor = ha == "head" ? 1 : ha == "game" ? 2 : ha == "gamebase" ? 3 : 0;
     c_hudPremul = c.GetBool("hud_premultiplied", true);
+    c_monoLeft = c.GetBool("left_eye_mono", false);
+    if (c_monoLeft.load()) LOGW("xr: LEFT EYE MONO fallback on - both eyes show the right image");
     c_pacing = c.GetStr("xr_pacing", "game") == "headset" ? 0 : 1;
     c_sharpen = std::max(0.0f, std::min(c.GetFloat("lumasharpen", 0.0f), 10.0f));
     { std::string g = c.GetStr("fov_dlss_gaze", "off"); c_gazeMode = g == "eyes" ? 1 : g == "sim" ? 2 : 0;
@@ -1408,6 +1434,7 @@ bool XrHostPublishStereo(ID3D12CommandQueue* queue, ID3D12Resource* left, ID3D12
     }
     int slot = PickSlot();
     if (slot < 0) return false;
+    if (c_monoLeft.load()) left = right;   // fallback: no valid left image - show the right eye in both
     ID3D12Resource* srcs[2] = {left, right};
     UINT xs[2] = {0, vertical ? 0u : (UINT)ld.Width};
     UINT ys[2] = {0, vertical ? ld.Height : 0u};

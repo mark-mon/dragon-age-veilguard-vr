@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 // D3D12 / DXGI hooks (phase 1: observe only).
 // A private dummy D3D12 device + command queue + flip swapchain gives the vtables of the real
 // implementations (D3D12Core / dxgi.dll); MinHook patches those functions, so every caller is seen,
@@ -15,6 +18,7 @@
 #include "dred.h"
 #include "limiter.h"
 #include "log.h"
+#include "crash.h"
 #include "globals.h"
 #include "xr_host.h"
 #include "../third_party/minhook/include/MinHook.h"
@@ -151,6 +155,8 @@ static void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
 }
 
 static HRESULT STDMETHODCALLTYPE Hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    CrashNoteThread("present");
+    CrashNote("present");
     DredPoll(sc);
     if (!(flags & DXGI_PRESENT_TEST)) { OnPresent(sc, sync, flags); FbViewOnPresent(); XrHostOnPresent(sc, QueueFor(sc)); WindowSizeOnPresent(sc, FbViewMode() == 2 && XrHostRunning()); }
     if (!(flags & DXGI_PRESENT_TEST)) LimiterOnPresent();
@@ -159,6 +165,8 @@ static HRESULT STDMETHODCALLTYPE Hk_Present(IDXGISwapChain* sc, UINT sync, UINT 
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE Hk_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
+    CrashNoteThread("present");
+    CrashNote("present1");
     DredPoll(sc);
     if (!(flags & DXGI_PRESENT_TEST)) { OnPresent(sc, sync, flags); FbViewOnPresent(); XrHostOnPresent(sc, QueueFor(sc)); WindowSizeOnPresent(sc, FbViewMode() == 2 && XrHostRunning()); }
     if (!(flags & DXGI_PRESENT_TEST)) LimiterOnPresent();
@@ -166,6 +174,9 @@ static HRESULT STDMETHODCALLTYPE Hk_Present1(IDXGISwapChain1* sc, UINT sync, UIN
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DredReport(sc, hr);
     return hr;
 }
+// ResizeBuffers1 log throttle. ResizeBuffers itself must always be forwarded: even a same-size call can perform a
+// required windowed/fullscreen transition during startup (suppressing one caused waitOnSwapChain to time out).
+static DWORD g_lastResizeTick = 0; static UINT g_lastResizeW = 0, g_lastResizeH = 0;
 static HRESULT STDMETHODCALLTYPE Hk_ResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
     LOGI("ResizeBuffers(%p, %u, %ux%u, fmt %d, flags %X)", sc, n, w, h, (int)f, fl);
     HRESULT hr = o_ResizeBuffers(sc, n, w, h, f, fl);
@@ -173,12 +184,22 @@ static HRESULT STDMETHODCALLTYPE Hk_ResizeBuffers(IDXGISwapChain* sc, UINT n, UI
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE Hk_ResizeBuffers1(IDXGISwapChain3* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, const UINT* m, IUnknown* const* q) {
-    LOGI("ResizeBuffers1(%p, %u, %ux%u, fmt %d, flags %X)", sc, n, w, h, (int)f, fl);
+    DWORD now = GetTickCount();
+    bool sizeChanged = (w != g_lastResizeW || h != g_lastResizeH);
+    if (sizeChanged || now - g_lastResizeTick > 1000) {
+        g_lastResizeTick = now; g_lastResizeW = w; g_lastResizeH = h;
+        LOGI("ResizeBuffers1(%p, %u, %ux%u, fmt %d, flags %X)", sc, n, w, h, (int)f, fl);
+    } else {
+        static int logged = 0;
+        if (logged++ < 3) LOGW("ResizeBuffers1: rapid resize to %ux%u suppressed (cutscene?)", w, h);
+    }
     HRESULT hr = o_ResizeBuffers1(sc, n, w, h, f, fl, m, q);
     if (SUCCEEDED(hr)) DescribeSwapchain(sc, "after resize1"); else LOGW("ResizeBuffers1 failed %08lX", hr);
     return hr;
 }
 static void STDMETHODCALLTYPE Hk_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    CrashNoteThread("ECL");
+    CrashNote("ecl", n);
     g_ecl.fetch_add(1); g_eclLists.fetch_add(n);
     {
         std::lock_guard<std::mutex> l(g_qmu);

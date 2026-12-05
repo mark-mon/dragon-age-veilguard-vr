@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 #pragma once
 // Foveated rendering with D3D12 Variable Rate Shading tier 2 (shading-rate image). Game-independent core:
 // the host tells it the render size and calls VrsOnSetRenderTargets from its OMSetRenderTargets hook; scene passes

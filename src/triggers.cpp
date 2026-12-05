@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Trigger files in <game>\DAVGVR\ for automated tests:
 //   dumpexe.trigger -> writes the exe's in-memory image to DAVGVR\exe_image.bin (decrypted / unpacked code)
 //   reload.trigger  -> re-reads config.txt (log_level, xr screen settings)

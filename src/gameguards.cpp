@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Game crash guards. See gameguards.h.
 //
 // Emitter resource guard (2026-11-24, user crashes 2026-11-05 and 2026-11-24, same instruction): the effects system

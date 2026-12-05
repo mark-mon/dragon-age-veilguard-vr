@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 // Render resolution at headset size (game-independent, for windowed / borderless D3D games).
 //
 // The game renders at its window's client size (the swapchain follows WM_SIZE). To render each eye at the headset's
@@ -111,12 +114,33 @@ void WindowSizeOnPresent(IDXGISwapChain* sc, bool vrActive) {
         int w = g_tw.load() == -2 ? (h * 16 / 9) & ~7 : int(rw * sc + 4.0f) & ~7;
         if (h < 360) h = 360;
         if (w < 360) w = 360;
+        // render_max_height (2026-11-25): cap the eye height and keep the aspect, so the whole width survives - a plain
+        // render_scale cut shrinks both axes. Above ~4300 px the left eye can break (Fix 18) and pixels above the
+        // headset's panel resolution cost GPU time for nothing; the 2026-11-25 log ran 4312x5104 (22.0 MP) and dropped to
+        // 20 fps in heavy areas, while the same PC rendered 3624x4288 (15.5 MP) at 45 fps. 0 = no cap.
+        int maxH = G().cfg.GetInt("render_max_height", 4300);
+        if (maxH > 0 && h > maxH) {
+            double k = (double)maxH / (double)h;
+            int nh = maxH & ~7, nw = (int)(w * k + 4.0) & ~7;
+            LOGW("render resolution auto: %dx%d (%.1f MP) is above render_max_height %d - capped to %dx%d (%.1f MP), aspect kept",
+                 w, h, (double)w * h / 1e6, maxH, nw, nh, (double)nw * nh / 1e6);
+            w = nw; h = nh;
+        }
         if (G().cfg.GetBool("render_resolution_snap", false)) {   // old behaviour: nearest standard 16:9 mode
             int best = 0;
             for (int i = 0; i < kSnapN; i++) if (std::abs(kSnap[i][1] - h) < std::abs(kSnap[best][1] - h)) best = i;
             LOGI("render resolution auto: headset eye %ux%u x %.2f -> %dx%d, snapped to %dx%d", rw, rh, sc, w, h, kSnap[best][0], kSnap[best][1]);
             w = kSnap[best][0]; h = kSnap[best][1];
-        } else LOGI("render resolution auto: headset eye %ux%u x %.2f -> %dx%d per eye%s", rw, rh, sc, w, h, g_tw.load() == -2 ? " (16:9)" : "");
+        } else {
+            LOGI("render resolution auto: headset eye %ux%u x %.2f -> %dx%d per eye%s", rw, rh, sc, w, h, g_tw.load() == -2 ? " (16:9)" : "");
+            // Caveat from the release notes / FINDINGS Fix 18: above ~4300 px eye height the left eye can break, and the
+            // cost is quadratic in scale. The Pimax-class recommendation (4312x5102) at scale 1.0 lands exactly there -
+            // the 2026-11-25 log ran at 4312x5104 per eye (2.7x the pixels of a 3840x2160 render) and fell from 45 to
+            // 20-30 fps in heavy areas.
+            if (h > 4300) LOGW("render resolution auto: %dx%d per eye (%.1f MP) is above the tested eye height (~4300 px) - "
+                               "the left eye can break and heavy areas drop to ~20 fps; lower render_scale (e.g. 0.6) or use "
+                               "render_resolution = auto16x9 / 3840x2160", w, h, (double)w * h / 1e6);
+        }
         g_tw = w; g_th = h;
     }
     DXGI_SWAP_CHAIN_DESC d{};

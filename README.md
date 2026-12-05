@@ -25,7 +25,9 @@ Full player notes are in [release/README.txt](release/README.txt). They cover:
 - known issues
 
 **Recommended setup (the defaults):** frame limit 2, i.e. a steady 45 fps at 90 Hz, plus OFXR-Bridge 2x frame
-generation for 90 fps in the headset. Foveated DLSS is on, starting at render scale 1.0.
+generation for 90 fps in the headset. Foveated DLSS is on, starting at render scale 1.0. In the game's graphics
+settings keep **Post Processing at Low** (Medium and above can white out the left eye and raise VRAM use sharply),
+with Depth of Field, Motion Blur and Vignette off.
 
 **Caveat:** too high a render resolution (roughly above 4300 px of eye height) breaks the left eye and the stereo
 effect. If depth looks wrong, lower the render scale and restart the game.
@@ -44,15 +46,57 @@ expects a toolchain wrapper at `$TC/build.sh`; the default is `/home/claude/tc`.
 `dist/version.dll`, `dist/version.pdb` and `dist/openxr_loader.dll`. The sources also build with MSVC: compile
 everything listed in `build.sh` into a DLL with `src/exports.def`.
 
+**Windows / Visual Studio:** open an *x64 Native Tools Command Prompt* and run `build_msvc.cmd` → `dist\version.dll`
+(and `dist\openxr_loader.dll`). With CMake instead: `cmake -B build-cmake -A x64` then
+`cmake --build build-cmake --config Release` → `build-cmake\dist\version.dll`.
+
+### What goes into a release zip
+
+Because the zip ships binaries, it must carry the licence material with it (GPL-3.0 §6, BSD-2 binary clause,
+Apache-2.0 §4, SIL OFL 1.1). A `DAVGVR_X.Y.zip` contains:
+
+| File | From |
+| --- | --- |
+| `version.dll` | `dist/version.dll` |
+| `openxr_loader.dll` | `third_party/openxr_loader/x64/bin/openxr_loader.dll` |
+| `README.txt` | `release/README.txt` |
+| `LICENSE` | repository root (GPL-3.0) |
+| `THIRD_PARTY_NOTICES.md` | repository root |
+| `licenses/LICENSE-APACHE-2.0.txt` | `third_party/openxr_loader/LICENSE` |
+| `licenses/OFL-Marcellus.txt`, `OFL-MarcellusSC.txt`, `OFL-Cinzel.txt` | `third_party/fonts/` |
+
+Tag the commit the DLLs were built from (`vX.Y`) and attach the zip to that tag's release, so the corresponding
+source is always one click away.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `src/` | The mod. `fbview.cpp` (engine views and stereo poses), `replay.cpp` (left-eye post-process replay), `slhook.cpp` (Streamline / DLSS), `fovdlss.cpp` (foveated DLSS), `vrs.cpp`, `xr_host.cpp` (OpenXR), `menu.cpp` |
 | `vrkit/` | Settings menu (Dear ImGui), Veilguard-styled (fonts in `third_party/fonts`, SIL OFL) |
-| `third_party/` | MinHook, OpenXR headers, OpenXR loader (x64) |
+| `third_party/` | MinHook, OpenXR headers, OpenXR loader (x64), menu fonts (OFL) |
 | `tools/` | Reverse-engineering helpers |
+| `build.sh`, `build_msvc.cmd`, `CMakeLists.txt` | Build scripts (Linux cross build, Visual Studio, CMake) |
+| `LICENSE`, `THIRD_PARTY_NOTICES.md` | Licence (GPL-3.0) and third-party notices |
 | `FINDINGS.md` | Development notes: engine structures, every fix and test |
+
+## Licence
+
+Free software under the **GNU General Public License, version 3.0** (GPL-3.0); the full text is in [LICENSE](LICENSE),
+the notices for everything bundled with it in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+    Dragon Age: The Veilguard VR (DAVGVR)
+    Copyright (C) 2026 mark-mon
+    Includes changes Copyright (C) 2026 Indath
+
+**Contributions merged in 1.0.4** from [Indath's fork](https://github.com/Indath/dragon-age-veilguard-vr): right-eye
+DLSS failure handling with per-eye fallback, the periphery TAA jitter fix and centre-preset choice, `render_max_height`,
+crash diagnostics (thread breadcrumbs, crash-safe logging), camera offset and experimental HUD anchors, `left_eye_mono`,
+the MSVC / CMake build files, and the reworked left-eye replay as a second engine (`stereo_replay_engine = v2`,
+`src/replay_v2.cpp`; the original is `src/replay_classic.cpp`, the default).
+
+**Corresponding source.** Every release is built from a tagged commit (`vX.Y.Z`); that tag is the exact source of the
+DLLs in the release zip.
 
 ## Credits
 
@@ -62,3 +106,6 @@ everything listed in `build.sh` into a DLL with `src/exports.def`.
 - Marcellus, Marcellus SC and Cinzel fonts (SIL Open Font License 1.1)
 - The foveated DLSS idea comes from [Cheeky Foveated DLSS](https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS).
   This is an independent implementation on the public NGX API.
+
+Dragon Age: The Veilguard is a trademark of Electronic Arts Inc. This project is an unofficial fan mod, not
+affiliated with or endorsed by EA or BioWare. No game files are included.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 // Frostbite 2021 (Dragon Age: The Veilguard) view hooks: probe + head tracking (+ stereo later).
 //
 //   exe+29ABFE0 buildViews(out, matrixTable, frameCtx)   out: +0 entries (0x2080 each), +8 ptr array, +0x10 count
@@ -23,6 +26,7 @@
 #include "slhook.h"
 #include "globals.h"
 #include "log.h"
+#include "crash.h"
 #include "resolver.h"
 #include "gameguards.h"
 #include "../third_party/minhook/include/MinHook.h"
@@ -61,6 +65,9 @@ static float c_worldScale = 1.0f;        // game metres per real metre
 static int   c_latency = 1;              // builds between setupView and the Present that shows it
 static float c_fakeYawDeg = 0.0f;        // debug: oscillating head yaw (null HMD)
 static bool  c_probeLog = false;
+static float c_camFwd = 0.0f;            // camera_forward: metres towards what the game camera looks at
+static float c_camRight = 0.0f;          // camera_right / camera_up: metres in the game camera's own frame
+static float c_camUp = 0.0f;
 
 // ---------------------------------------------------------------- small math
 struct V3 { float x, y, z; };
@@ -112,8 +119,21 @@ static Xf ApplyPose(const Xf& base, const XrPosef& pose, float scale) {
     return {toWorld(hr), toWorld(hu), toWorld(hb), base.p + toWorld(p) * scale};
 }
 
+// camera_forward / camera_right / camera_up (config, default 0 = the game's own camera): shift the whole rig in the
+// game camera's frame, in game metres. Forward = -row2, i.e. towards whatever the game camera looks at, so a positive
+// camera_forward pulls the third-person camera towards the character (~1.0-2.0 = closer, ~2.2 = at the character's
+// head). The offset is constant per frame and goes into the previous transform too, so motion vectors stay clean. It
+// only moves the render camera: the game still aims / interacts from its own camera, so large values put the reticle
+// and interaction rays off what the eye sees, and cutscenes / photo mode get the same shift.
+static Xf ShiftBase(const Xf& b) {
+    if (c_camFwd == 0.0f && c_camRight == 0.0f && c_camUp == 0.0f) return b;
+    Xf o = b;
+    o.p = b.p + b.r * c_camRight + b.u * c_camUp + b.b * (-c_camFwd);
+    return o;
+}
+
 // ---------------------------------------------------------------- per-frame pose ring
-struct FramePose { uint64_t serial = 0; XrHostEye eyes[2]{}; bool valid = false; bool sbs = false; bool hasCam = false; float cam[3] = {}; float rot[9] = {}; };
+struct FramePose { uint64_t serial = 0; XrHostEye eyes[2]{}; bool valid = false; bool sbs = false; bool hasCam = false; float cam[3] = {}; float rot[9] = {}; Xf base{}; Xf now{}; };
 static const int kRing = 64;   // several buildViews calls per rendered frame (shadow / reflection views)
 static FramePose g_ring[kRing];
 static std::mutex g_ringMu;
@@ -184,6 +204,7 @@ static bool GetHead(XrHostEye eyes[2], XrPosef& head) {
 }
 
 static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, void* prevXf, void* curXf) {
+    CrashNoteThread("buildViews");   // crash reports then say whether the fault was on a view-building thread
     uint64_t n = g_setups.fetch_add(1);
     bool dump = g_dumpArmed.load() == 2;
     if (dump || (c_probeLog && n < 4)) {
@@ -208,7 +229,7 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             alignas(16) float xf[36]; memcpy(xf, curXf, sizeof(xf));
             alignas(16) float pxf[36]; memcpy(pxf, prevXf, sizeof(pxf));
             Xf game = ReadXf(xf);
-            Xf base = c_level ? Level(game) : game;
+            Xf base = ShiftBase(c_level ? Level(game) : game);
             bool stereo = mode == Mode::Stereo;
             Xf now = ApplyPose(base, stereo ? eyes[0].pose : head, c_worldScale);
             WriteXf(xf, now);
@@ -250,7 +271,7 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             {
                 std::lock_guard<std::mutex> l(g_prevMu);
                 if (g_prevValid && t_serial == g_prevSerial + 1) WriteXf(pxf, g_prevXf);
-                else { Xf pg = ReadXf(pxf); WriteXf(pxf, ApplyPose(c_level ? Level(pg) : pg, head, c_worldScale)); }
+                else { Xf pg = ReadXf(pxf); WriteXf(pxf, ApplyPose(ShiftBase(c_level ? Level(pg) : pg), head, c_worldScale)); }
                 g_prevXf = now; g_prevSerial = t_serial; g_prevValid = true;
             }
             // Symmetric frustum covering both eyes (mono): fovY and aspect from the max tangents.
@@ -272,6 +293,7 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             o_Setup(entry, idx, r8, camCopy, pxf, xf);
             // The frame shows the head pose (both eyes see the same image from the head centre).
             FramePose fp; fp.serial = t_serial; fp.valid = true;
+            fp.base = base; fp.now = now;
             { float va = c_fovFromViewport.load() ? ViewportAspect(camCopy) : 0.0f; if (va > 0) tx = ty * va; }
             XrFovf f{-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty)};
             for (int i = 0; i < 2; i++) { fp.eyes[i].pose = head; fp.eyes[i].fov = f; }
@@ -311,7 +333,17 @@ static void ConstructEntry(char* e, const char* e0) {
     *(uint32_t*)(e + 0x2078) = keep;
 }
 
+// The engine's view builder output (out+0 entries 0x2080 each, out+8 the entry+0x150 pointer array, out+0x10 count).
+// Before we append a second view (2026-11-25, crash analysis of exe+1C46C2F): never write into those arrays unless they
+// really hold two entries - a builder buffer that is smaller than we assume would be a way for the mod to corrupt engine
+// memory, which is exactly the kind of damage that shows up later as a null pointer in an engine job.
+static bool CanAppendView(char* entries, void** ptrs) {
+    if (!Readable(entries, 2 * 0x2080) || !Readable(ptrs, 2 * sizeof(void*))) return false;
+    return ptrs[0] == entries + 0x150;   // the engine's own invariant for slot 0
+}
+
 static void* __fastcall Hk_Build(void* out, void* table, void* r8) {
+    CrashNoteThread("buildViews");
     uint64_t n = g_builds.fetch_add(1);
     t_mainDone = false;
     t_right.valid = false; t_sbsOk = false;
@@ -328,11 +360,18 @@ static void* __fastcall Hk_Build(void* out, void* table, void* r8) {
             for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) fp.rot[i * 3 + j] = a0[i * 4 + j]; }
     }
     bool appended = false;
-    if (t_right.valid && count == 1 && g_stereoOk) {
+    char* entries = *(char**)out;
+    void** ptrs = *(void***)((char*)out + 8);
+    bool wantAppend = t_right.valid && count == 1 && g_stereoOk;
+    bool canAppend = wantAppend && CanAppendView(entries, ptrs);
+    if (wantAppend && !canAppend) {
+        static std::atomic<DWORD> tBad{0};
+        DWORD now = GetTickCount();
+        if (now - tBad.exchange(now) > 5000) LOGW("fbview: builder output %p does not hold two views - not appending (single view this frame)", out);
+    }
+    if (canAppend) {
         appended = true;
         // Native stereo experiment: append the right eye as a second view (copy of the main entry, set up again).
-        char* entries = *(char**)out;
-        void** ptrs = *(void***)((char*)out + 8);
         char* e0 = entries; char* e1 = entries + 0x2080;
         if (c_stereoBuild == 0) memcpy(e1, e0, 0x2080);
         else ConstructEntry(e1, e0);
@@ -393,7 +432,7 @@ static void* __fastcall Hk_Build(void* out, void* table, void* r8) {
         *(uint32_t*)((char*)out + 0x10) = count = 2;
         if (g_stereoBuilds.fetch_add(1) == 0) LOGI("fbview: stereo - appended right-eye view (entries %p, register %d)", entries, c_stereoRegister);
     }
-    if (count > 0) ReplaySetStereoFrame(appended);
+    if (count > 0) { ReplaySetStereoFrame(appended); CrashNote(appended ? "build+append" : "build", count); }
     static bool vtLogged = false;
     if (!vtLogged && count > 0) {   // RE aid: the view registry object used by the builder (exe+6207E90)
         vtLogged = true;
@@ -495,6 +534,53 @@ bool FbViewStereoPosesForSerial(unsigned long long serial, XrHostEye eyes[2]) {
         LOGI("fbview: frame/pose pairing by command-list stamp: %llu paired, %llu not in the ring (10 s)", (unsigned long long)s_serialHit.exchange(0), (unsigned long long)s_serialMiss.exchange(0)); }
     return true;
 }
+bool FbViewHudPose(float distance, float height, float right, float outPos[3], float outRot[4]) {
+    uint64_t s = g_newestMain.load();
+    if (!s) return false;
+    FramePose fp;
+    { std::lock_guard<std::mutex> l(g_ringMu); fp = g_ring[s % kRing]; }
+    if (!fp.valid || fp.serial != s) return false;
+    const XrPosef& e = fp.eyes[0].pose;
+    V3 o = QRot(e.orientation, {right, height, -distance});
+    outPos[0] = e.position.x + o.x; outPos[1] = e.position.y + o.y; outPos[2] = e.position.z + o.z;
+    outRot[0] = e.orientation.x; outRot[1] = e.orientation.y; outRot[2] = e.orientation.z; outRot[3] = e.orientation.w;
+    return true;
+}
+
+// Camera-fixed HUD: anchor the panel once, then move it only with the game camera base transform (right stick / game
+// movement). The head/eye pose is deliberately not used, so physically moving the HMD does not move the panel.
+static bool g_hudBaseValid = false;
+static Xf g_hudBase0{};
+static V3 g_hudRoomOrigin{};
+static std::mutex g_hudAnchorMu;
+void FbViewResetHudAnchor() { std::lock_guard<std::mutex> l(g_hudAnchorMu); g_hudBaseValid = false; }
+bool FbViewHudPoseBase(float distance, float height, float right, float outPos[3], float outRot[4]) {
+    uint64_t s = g_newestMain.load();
+    if (!s) return false;
+    FramePose fp;
+    { std::lock_guard<std::mutex> l(g_ringMu); fp = g_ring[s % kRing]; }
+    if (!fp.valid || fp.serial != s) return false;
+    const XrPosef& e = fp.eyes[0].pose;
+    std::lock_guard<std::mutex> anchor(g_hudAnchorMu);
+    if (!g_hudBaseValid) { g_hudBase0 = fp.base; g_hudRoomOrigin = {e.position.x, e.position.y, e.position.z}; g_hudBaseValid = true; }
+    // Game-camera movement since the anchor, expressed in the anchor camera frame and converted to room metres.
+    V3 d = fp.base.p - g_hudBase0.p;
+    V3 local{d.x * g_hudBase0.r.x + d.y * g_hudBase0.r.y + d.z * g_hudBase0.r.z,
+             d.x * g_hudBase0.u.x + d.y * g_hudBase0.u.y + d.z * g_hudBase0.u.z,
+             d.x * g_hudBase0.b.x + d.y * g_hudBase0.b.y + d.z * g_hudBase0.b.z};
+    float invScale = c_worldScale > 1e-6f ? 1.0f / c_worldScale : 1.0f;
+    local = local * invScale;
+    // Yaw only: pitch/roll of the headset must not rotate the camera-fixed HUD.
+    auto yawOf = [](const Xf& b) { V3 f{-b.b.x, -b.b.y, -b.b.z}; return std::atan2(-f.x, -f.z); };
+    float yaw = yawOf(fp.base) - yawOf(g_hudBase0);
+    XrQuaternionf q = QYaw(yaw);
+    V3 off = local + V3{right, height, -distance};
+    V3 o = QRot(q, off);
+    outPos[0] = g_hudRoomOrigin.x + o.x; outPos[1] = g_hudRoomOrigin.y + o.y; outPos[2] = g_hudRoomOrigin.z + o.z;
+    outRot[0] = q.x; outRot[1] = q.y; outRot[2] = q.z; outRot[3] = q.w;
+    return true;
+}
+
 static uint64_t g_stampForCam = 0;
 void FbViewNoteStamp(unsigned long long stamp) { g_stampForCam = stamp; }
 bool FbViewStereoPosesForCam(const float cam[6], XrHostEye eyes[2]) {
@@ -543,10 +629,14 @@ bool FbViewStereoPosesForCam(const float cam[6], XrHostEye eyes[2]) {
 
 void FbViewApplyConfig() {
     GameGuardsApplyConfig();
+    FbViewResetHudAnchor();
     std::string m = G().cfg.GetStr("vr_mode", "stereo");
     c_mode = m == "flat" ? (int)Mode::Flat : m == "stereo" ? (int)Mode::Stereo : (int)Mode::Head;
     c_level = G().cfg.GetBool("level_camera", true);
     c_worldScale = G().cfg.GetFloat("world_scale", 1.0f);
+    c_camFwd = G().cfg.GetFloat("camera_forward", 0.0f);
+    c_camRight = G().cfg.GetFloat("camera_right", 0.0f);
+    c_camUp = G().cfg.GetFloat("camera_up", 0.0f);
     c_latency = G().cfg.GetInt("pose_latency_frames", 1);
     c_pairCam = G().cfg.GetStr("pose_pairing", "camera") != "latency";   // camera pairing verified by the world-lock test (122)
     c_fakeYawDeg = G().cfg.GetFloat("debug_fake_head_yaw_deg", 0.0f);
@@ -560,6 +650,14 @@ void FbViewApplyConfig() {
     LOGI("fbview stereo config: register %d build %d index %d force_update %d", G().cfg.GetInt("stereo_register_view", 1), G().cfg.GetInt("stereo_build", 1), c_stereoIdx, c_stereoForceUpdate);
     c_sbs = G().cfg.GetBool("stereo_side_by_side", false);
     ReplaySetSnapshot(G().cfg.GetInt("stereo_replay_snapshot", 2));
+    ReplaySetSnapshotEpoch(G().cfg.GetBool("stereo_replay_snapshot_epoch", false) ? 1 : 0);
+    ReplaySetSnapshotRbw(G().cfg.GetBool("stereo_replay_snapshot_rbw", false) ? 1 : 0);
+    ReplaySetEyeProbe(G().cfg.GetBool("stereo_replay_eye_probe", false) ? 1 : 0);
+    ReplaySetSnapshotAuto(G().cfg.GetBool("stereo_replay_snapshot_auto", false) ? 1 : 0);
+    LOGI("replay snapshot config: mode %d, graph epochs %d, read-before-write %d, eye probe %d, auto %d",
+         G().cfg.GetInt("stereo_replay_snapshot", 2), G().cfg.GetBool("stereo_replay_snapshot_epoch", false) ? 1 : 0,
+         G().cfg.GetBool("stereo_replay_snapshot_rbw", false) ? 1 : 0, G().cfg.GetBool("stereo_replay_eye_probe", false) ? 1 : 0,
+         G().cfg.GetBool("stereo_replay_snapshot_auto", false) ? 1 : 0);
     const bool perEye = G().cfg.GetBool("stereo_dlss_per_eye", true);
     SlHookEnable(c_mode.load() == (int)Mode::Stereo && perEye);
     { fovdlss::Config fc; fc.enabled = G().cfg.GetBool("fov_dlss", true);
@@ -568,6 +666,7 @@ void FbViewApplyConfig() {
       auto preset = [](const std::string& v) -> unsigned { if (v.size() == 1 && v[0] >= 'A' && v[0] <= 'Z') return (unsigned)(v[0] - 'A' + 1); if (v.size() == 1 && v[0] >= 'a' && v[0] <= 'z') return (unsigned)(v[0] - 'a' + 1); return 0u; };
       fc.periphPreset = preset(G().cfg.GetStr("fov_dlss_periphery_preset", "E")); if (!fc.periphPreset) fc.periphPreset = 5;
       fc.periphTaa = G().cfg.GetBool("fov_dlss_periphery_taa", true); fc.taaBlend = G().cfg.GetFloat("fov_dlss_taa_blend", 0.1f);
+      fc.taaJitter = G().cfg.GetBool("fov_dlss_taa_jitter", true);
       fc.centrePreset = preset(G().cfg.GetStr("fov_dlss_centre_preset", "game")); fc.debugBorder = G().cfg.GetBool("fov_dlss_border", false);
       fovdlss::SetConfig(fc); }
     { vrs::Config vc; vc.enabled = G().cfg.GetBool("fov_vrs", false); vc.inner = G().cfg.GetFloat("fov_vrs_inner", 0.6f);
@@ -576,15 +675,22 @@ void FbViewApplyConfig() {
     SlHookSetRightJitter(0);   // test options retired (2026-11-04): jitter as the game reports, routing by call order
     ReplaySetPairStamp(G().cfg.GetBool("pose_pairing_stamp", true));
     SlHookSetTagRouting(0);
-    ReplaySetLeftInputs(G().cfg.GetInt("stereo_replay_left_inputs", 1));
+    // GetBool: the in-headset menu writes true / false for this Bool option while config.txt uses 1 / 0 - GetInt() read
+    // "true" as 0, so selecting it in the menu (or any config with true) silently turned the left inputs OFF (user log
+    // 2026-11-25: config = true, log "left inputs OFF", 0 taken all session = Fix 7 disabled).
+    ReplaySetLeftInputs(G().cfg.GetBool("stereo_replay_left_inputs", true) ? 1 : 0);
     ReplaySetHistory(G().cfg.GetBool("stereo_replay_history", true) ? 1 : 0);
     ReplaySetSceneHistory(0);   // off: no effect on the right eye, broke HUD / menus (user, stage 15)
+    // 2026-11-25: per-eye depth / per-view constants for the replayed range. Both default off; they only change what the
+    // LEFT eye's replayed effect passes read (see replay.cpp / FINDINGS.md "fire ... differ between the eyes").
+    ReplaySetLeftDepth(G().cfg.GetBool("stereo_replay_left_depth", false) ? 1 : 0);
+    ReplaySetViewConsts(G().cfg.GetBool("stereo_replay_view_consts", false) ? 1 : 0);
     { std::string h = G().cfg.GetStr("hud_layer", "1");   // 0 / 1 (menu writes false / true), 2 / 3 debug modes
       ReplaySetHudLayer(h == "true" ? 1 : h == "false" ? 0 : atoi(h.c_str())); }
     ReplaySetDebug(G().cfg.GetInt("stereo_replay_debug", 0), G().cfg.GetInt("stereo_replay_start_shift", perEye ? 1 : 0));
     ReplaySetMode(c_mode.load() == (int)Mode::Stereo && !c_sbs && G().cfg.GetBool("stereo_replay", true) ? 1 : 0);
-    LOGI("fbview config: vr_mode %s, level_camera %d, world_scale %.2f, pose_latency_frames %d, fake yaw %.1f",
-         m.c_str(), (int)c_level.load(), c_worldScale, c_latency, c_fakeYawDeg);
+    LOGI("fbview config: vr_mode %s, level_camera %d, world_scale %.2f, pose_latency_frames %d, fake yaw %.1f, camera offset fwd %.2f right %.2f up %.2f m",
+         m.c_str(), (int)c_level.load(), c_worldScale, c_latency, c_fakeYawDeg, c_camFwd, c_camRight, c_camUp);
 }
 
 void FbViewDumpTrigger() { g_dumpArmed = 1; g_jitLog = 6; }

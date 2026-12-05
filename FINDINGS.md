@@ -524,3 +524,373 @@ UAV exit), replay starts after the right evaluate's list (or the right output's 
   version.pdb), user README (requirements: DLSS/FSR/XeSS, frame gen off, DLSS DLL >= 310; install; controls L3+R3 or
   Insert / F8 / F9 / F10; menu; caveat: too high a render resolution (~4300+ px eye height) breaks the left eye ->
   lower render scale) and DAVGVR_1.0.zip (dlls + README). Foveated DLSS stays off by default (README recommends ON).
+
+
+## Crash 17/24/25 November 2026: null binding object in the engine's descriptor fill (exe+1C46C2F)
+- Three hard crashes to desktop while walking around (davgvrcrash1.log, davgvr.log twice), **byte-identical stacks**:
+  `C0000005` at `exe+1C46C2F`, `info 0 0` (read at address 0), `rdx=0`, then `1C3FD8F 1C36D0C 1C424ED 1C36B28`
+  (render/material code) and `23539AA 2359C59 2357066 2359B02 2359E53 23597B4 1F94A65 1F94909 11F1E10 1ABDC1A`
+  (a task lambda invoked through the engine's SEH task wrapper). No frame of ours - but our hooks are jmp detours, so
+  that alone proves nothing.
+- Decoded the exe (the game is installed on this PC): the fault is in a small thunk `exe+1C46C20..1C46DA7` -
+  `mov rax,[rdx] / call [rax+0x10] / switch (format-7) ...` - it describes a bound object into a descriptor block
+  (`float4`s per format, resource pointer at +0x28, bytes at +0x40..0x42). Its caller is the "fill the render binding
+  slots" function `exe+1C3F370` (3.9 KB; it caches the settings object at `exe+0x6075388`), called from the material job
+  `exe+1C39060` for several descriptor blocks (`+0x1c0`, `+0x630`, `+0xd30`).
+- The call sites are guarded: `cmp qword ptr [rbx+0x48], rbp / je`, with `rbp` = the **default-object sentinel** (the
+  cached settings object). The crash means a slot in the material's binding block held **0** instead of that sentinel -
+  the engine broke its own invariant, the guard let the null through, and the filler dereferenced it.
+- The engine switched frame layout a few seconds earlier (a new output-size depth `f19` barrier in the last batch) -
+  a render path it rarely runs. The faulting job runs on a thread that also runs `buildViews`; the new breadcrumbs show
+  the last mod action there was `build+append`, in the same millisecond. Whether the appended second view makes that
+  path reachable is unproven: the null slot is engine/material state, which the mod never writes.
+- **Crash guard** (`crash.cpp`, config `crash_guard = 1`): the filler is resolved by signature (`BindFill`, matches
+  exactly once) and the faulting instruction is recognised (`Rip == filler+0xF`, `rdx == 0`, a *read*, AV). The handler
+  then returns from that call exactly as the engine's own "slot is default" branch does (saved rdi at `[rsp+0x20]`,
+  return address at `[rsp+0x28]`), logs "crash guard: null binding object ... caller ... - skipped the fill" and lets the
+  frame continue. Every other exception is still only reported, so the game's own handlers run. The first 20 hits are
+  logged, then every 500th.
+- Diagnostics that produced the above (kept): a fatal exception now logs the faulting instruction bytes, the faulting
+  thread's role (`buildViews` / `ECL` / `present`) and the last eight mod actions on that thread with ages.
+  `LogWriteCrash` never blocks on the log lock (the crashed thread may be holding it).
+- Also hardened: before appending the right-eye view, `fbview.cpp` verifies that the builder's arrays really hold two
+  entries (`entries[1]` readable, pointer array readable, `ptrs[0] == entry0+0x150`). A build that hands us a smaller
+  buffer now renders one view for that frame instead of writing past it (rate-limited warning).
+- Open: if the guard fires often, the real fix is to find what zeroes the slot (a module unbinding a texture). The
+  guard's log line names the descriptor block and the calling site - together with the `.pdata` function ranges and a
+  disassembler (see `out/disasm.py`-style scripts) that is enough to repeat this analysis on the next game build.
+
+
+## 2026-11-25 (later): frame drops at 4312x5104, invisible right-eye DLSS failures, left inputs off
+- Session log (2352 lines, 9 min, no crash): the crash guard fired **5 times** ("crash guard: null binding object ...
+  skipped the fill, the game continues", hits 1-5 at 10:15:05, 10:17:12, 10:17:17, 10:18:35, 10:19:25) and the game kept
+  running - the CTD is gone. Same block/caller every time (`caller exe+1C3FD8F`), so the engine still walks that path
+  now and then; the fill is skipped, the frame continues.
+- **Render size**: `render_resolution = auto`, `render_scale = 1.0` -> "headset eye 4312x5102 x 1.00 -> 4312x5104 per
+  eye" at 10:14:37 (after the 600-present wait) = 22.0 MP/eye, **2.7x** the pixels of a 3840x2160 render, and past the
+  ~4300 px fine-height caveat (Fix 18). Same session: 45 fps at 3840x2160 before that resize, 41-45 after, 34-37 in the
+  open streets and 19-27 in the heavy area from 10:19:44 on. The mod's own cost stayed flat (snapshots 1.1-1.6 ms /
+  ~670 MB, restore 2.1-2.6 ms, left replay 1.7 ms, hand-off 0.5 ms) against a 45 ms frame period - the game itself is
+  GPU-bound at that size. No own-list busy, no frames without a replay range, no allocator skips, 0 throttling.
+- **`sl: slEvaluateFeature(vp 1) -> 39`**: 20 lines at 10:16:54 and one at 10:19:38, then silence - `g_errLog` (20) was
+  shared by every SL failure path, so a *continuous* failure became invisible once it hit 0. This is the right eye's
+  DLSS being rejected: that view gets no reconstruction for those frames (slower, aliased). Fix: failures are counted
+  (`s_evalFail`, shown in the 10 s line as "N failed evaluates (10 s) / M total"), logged without a hard cap (first 20,
+  then every 200), and the next right-eye evaluate **rebuilds viewport 1's state** (options re-applied, tag-routing
+  counters reset) instead of doing nothing.
+- **`left inputs taken 0 / restored 0`** all session: `stereo_replay_left_inputs = false` in config.txt, not a detection
+  failure. `ReplaySetLeftInputs` now logs the state ("left inputs OFF: the left replay reuses the shared inputs"), and the
+  auto-resolution path warns when it lands above ~4300 px (with the size, MP and the two ways out).
+- **`render_max_height` (new, 2026-11-25)**: caps the eye height of `auto` / `auto16x9` and keeps the aspect, so the
+  whole width survives instead of `render_scale` shrinking both axes. With the Pimax recommendation (4312x5102) and
+  `render_max_height = 4300` the size becomes 3632x4296 (15.6 MP) - the same point this PC already ran at 45 fps
+  (3664x4336, 15.9 MP) - instead of 4312x5104 (22.0 MP, 20 fps in heavy areas). Explicit `render_resolution = 4312x4296`
+  keeps the full width and only drops the vertical band that the ~0.99-aspect eye FOV may never have shown (18.5 MP);
+  try it once and check for cropping.
+- Note for next time: the 39 burst appeared while the game slowed down, not at a resize (the only resizes are the two at
+  startup), so it is more likely Streamline rejecting a viewport-1 evaluation under memory/time pressure than our remap.
+
+## 2026-11-25 evening: the fps cliffs are failed right-eye DLSS evaluates (log with the new counter)
+- Session at 4312x5104 again (the *old* config.txt had no `render_max_height` line: defaults are only written for a new
+  file, so the new key never reached it - fixed by making 4300 the code default and adding it to the Display menu page).
+- The new 10 s counter made the real cause visible: `sl: right eye on viewport 1: ... 146 failed evaluates (10 s)` where
+  146 was *all* evaluates of that window (then 141/141, 132/132, 129/129, 137/137). fps in exactly those windows: 13-20
+  (8-16 in menus), and it recovered when the failures stopped (12/562 -> 0: 32-45 fps). The mod's own copies degrade in
+  the same windows (`left DLSS save` 0.26 -> 7.4 ms, `restore` 2.1 -> 9.0 ms, snapshots unchanged) - the GPU is under
+  memory/bandwidth pressure, so both the evaluate and our copies crawl.
+- The same session showed a second self-inflicted problem: the first version of the retry re-applied the viewport-1 options
+  for *every* failing frame - 4406 `re-applying ...` lines plus an option copy each, all flushed to disk. Now throttled to
+  once a second.
+- New behaviour: 30 consecutive right-eye failures -> per-eye DLSS OFF for 20 s (backoff 60/120/300/600 s), so the game's
+  own DLSS instance handles both views (right eye may ghost) instead of every frame failing. `per_eye_dlss_fallback = 0`
+  keeps per-eye DLSS strict.
+- The 10 s line also counts **the game's own** (unremapped) DLSS evaluates now:
+  `... | the game's own evaluates failed N (10 s) / M total`. Ours failing alone = the remap/state; both failing = the
+  GPU/VRAM limit at this size. That decides whether to chase code or the render size.
+
+## 2026-11-25 (night): "AA broken around characters' heads / hair" - periphery TAA jitter fix + preset knobs
+- User (Pimax Crystal, 4090, DLSS 310.7 via Swapper, 3632x4296 per eye -> DLSS balanced 2107x2492, foveated DLSS
+  centre 0.65): antialiasing breaks up around heads / hair and it is worse at lower render resolutions. The log shows
+  `fov_dlss_periphery_taa = 0` **and** `fov_dlss_periphery = 0`, i.e. the outer 58 % of each eye (1 - 0.65^2) is a plain
+  bilinear blow-up (1.72x per axis) of the *jittered* render: no resolve at all, and the jitter makes the edges crawl.
+  Thin, high-contrast, animated geometry (hair, fur, wires) shows it first, and it scales with the upscale ratio -
+  hence "worse at low resolution". The 8 % feather band around the centre blends DLSS into that, so anything sitting
+  on the centre edge (heads at the sides of a third-person view) looks broken twice over.
+- Real bug in the periphery TAA path itself (the option that is meant to fix this): DLSS motion vectors do **not** contain
+  the sub-pixel jitter (the resolver removes it), so `puv = uv + mv` was off by (jitter_prev - jitter_cur) every frame -
+  up to 0.5 render px = 0.9 output px at 1.72x. The history could never converge: soft edges plus a one-frame ghost,
+  worst on hair, and no blend weight fixes it (a lower blend only smears more).
+- Fix (src/fovdlss.cpp): `Jitter.Offset.X/Y` (NGX parameter, **render pixels**) is read per DLSS handle; the composite
+  cbuffer carries `jit = previous - current`, and the shader reprojects with `puv = uv + m + jit / renderSize`
+  (derivation: o_prev = o_cur + (mv + J_prev - J_cur) * s). State is per handle = per eye and is updated on every
+  DLSS-SR evaluate, even while foveation is off, so the first TAA frame after a menu change still pairs with the
+  previous rendered frame. Config `fov_dlss_taa_jitter` (default 1, menu "Periphery jitter fix"); log line
+  "fovdlss: DLSS jitter (...) -> periphery TAA history shift (...) render px" confirms the units on a new PC.
+- `fovdlss::SetConfig` now logs the periphery mode (DLSS / TAA jitter-corrected / none) and warns when foveated DLSS
+  runs with **no** periphery AA at all (the user's config). New menu entries: "Periphery new-frame blend"
+  (`fov_dlss_taa_blend`, 0.02-0.5) and "Centre DLSS preset" (`fov_dlss_centre_preset` = game | J | K | M; the presets
+  differ in how thin geometry is reconstructed - J flickers more but ghosts less, K is the balanced/quality default).
+  config.cpp documents the whole foveated-DLSS block.
+- Validated: both compute shaders compile with fxc (cs_5_0); the complete DLL builds with MSVC 19.51 (CMake + Ninja,
+  out/build_msvc -> dist). **Not yet tested in game.** If the outer area still shimmers: "Periphery DLSS (2nd pass)"
+  or a larger centre (0.75-0.8). Hair inside the centre is plain DLSS quality: preset, DLSS mode and render scale are
+  the only knobs there - and a DLSS DLL >= 310 stays required.
+
+### Follow-up (user test, same evening): only the DLL's own preset (and M) reconstruct the centre
+- Log (build Nov 25 2026 11:35:37, DLSS 310.7, render 2421x2864 -> 3632x4296 = 1.5x, centre 0.70): the new path runs -
+  "fovdlss: ON, centre 0.70 x 0.70 of each eye, periphery TAA (jitter-corrected)", jitter -0.375/+0.438 (render px,
+  inside +-0.5 as assumed) with history shifts of (-0.812 -0.333) render px ~ 1.2 output px, 0 failed evaluates,
+  every centre feature created with result 1. So the periphery fix is active and sane; what the user then saw was the
+  preset experiment.
+- User: **every preset except "game" (and M) breaks the AA completely and makes ground / trees look wrong.** The log
+  shows J (10) -> K (11) -> M (13) -> game (0), each with a successful feature create - so the override works, the
+  *models* reconstruct the cropped centre badly. "game" = the app set no hint at all, and DLSS 4.5 then picks its own
+  (OTA-updated) default model, which is not preset J or K: forcing a numeric preset pins an older model.
+- Changes: the menu now offers only "game" and "M" (an existing J/K value from config.txt is still shown, labelled
+  "not recommended"); `fovdlss::SetConfig` logs the preset with the rest of the foveated state and warns for anything
+  except 0/13; the first two game DLSS-SR creates log the game's own hints and PerfQualityValue
+  ("fovdlss: game DLSS-SR create: preset hints DLAA/Q/B/P/UP/UQ 0/0/0/0/0/0 ..."), which settles what "game" means
+  on a future DLL.
+
+### Bug found in the same log: `stereo_replay_left_inputs = true` was read as OFF (Fix 7 disabled)
+- `fbview.cpp` read the key with `GetInt(...)`, but the in-headset menu registers it as a **Bool** option and writes
+  `true` / `false`; `strtol("true")` = 0. So the user's "left inputs ON" silently became OFF: startup line
+  "replay: left inputs OFF: the left replay reuses the shared inputs", then "left inputs taken 0 / restored 0" for the
+  whole 30 min session (the one all of the above image comparisons were made in). Fix 7 (restore pass 2 = the left
+  view's own post inputs) was **not** active - the left eye's replayed post chain read inputs already overwritten by the
+  right view, which is exactly the kind of left/right difference that shows up first on high-contrast thin geometry.
+- Fixed: fbview.cpp uses `GetBool("stereo_replay_left_inputs", true)` (1 / 0 in config.txt still works), menu.cpp reads
+  the same. Only key with this Bool-option/Int-reader mismatch (checked every GetInt in src/).
+- Diagnostic to keep an eye on: the 10 s line must say "left inputs taken N / restored N" with N > 0 (it was 0 in every
+  user log so far), and the startup line must say "left inputs on: the left eye gets its own post inputs".
+
+
+### Root cause of the white/purple left eye after menus: Streamline result 39 = eWarnOutOfVRAM (2026-11-25)
+- The 11:35 build log reports `timing ... snapshots 0.98 (609 MB) ... restore 1.91 (609 MB)` at 3632x4296, then
+  `slEvaluateFeature(vp 1) -> 39` and `the game's own slEvaluateFeature -> 39` in the same seconds. Streamline's enum
+  has `39 = eWarnOutOfVRAM` (20 = eErrorMissingInputParameter), so neither the viewport nor the tag routing was broken:
+  the process was out of VRAM and DLSS refused to run. Post Processing Low helped because it shrinks the frame graph;
+  toggling SSR/bloom "cleared" the artifact because the engine released/reallocated its transients, temporarily
+  relieving the pressure. The left eye then displayed the stale/corrupt result of the failed replay.
+- Memory fixes in replay.cpp: mode 2 now snapshots only resources **the replayed lists write** (read-only inputs such as
+  the saved left DLSS output are never copied); snapshot clones carry a `lastUse` and old frame-graph clones are retired
+  after ~1 s instead of living for the session; on result 39 all clones not used by the current frame are retired at once.
+- slhook.cpp/ReplayNoteDlssFailed: a failed evaluate is no longer treated as a valid output. `ReplayNoteDlss` records the
+  tag before the call, so on failure the list's eye is cleared and replay skips that frame rather than copying the left
+  image over a stale right DLSS output and replaying the post chain from it.
+- Expected in the log: no `609 MB` snapshots (the number should drop by at least the saved DLSS output, ~120 MB at 4K),
+  `retired N snapshot clone(s) from an old frame graph` after a menu transition, and `eWarnOutOfVRAM` named explicitly
+  if memory is still tight. Result 39 no longer triggers a pointless viewport-options resync.
+- Follow-up log (12:34, DLL 12:30): white recurred after a cutscene with **no 39**, at the HUD-target `null -> new`
+  transition (`12:37:59`). The left-input map then showed a **guessed** source: `...<-...@l45G`. Same-size/subrect
+  guessing can name another transient and is not reliable across a menu/cutscene graph change. Guessing is now removed:
+  left inputs are copied only when the exact left source (`lastRead[r] > evaluate`) is visible.
+- Added `ReplayForceRecover()` and Debug menu **"Recover left eye / replay"**: retires every snapshot/history clone and
+  clears descriptor/state, saved-left-DLSS and per-eye DLSS mappings under the replay lock. Result 39 now triggers this
+  full recovery automatically at Present, not just a partial trim.
+- New menu option "Recover left eye / replay" is the definitive manual clear when an image is already stale; it rebuilds
+  the replay state on the next frame without changing graphics settings or dropping stereo.
+
+### Regression: permanent white left eye at startup with `stereo_replay_left_inputs = false` (2026-11-25)
+- The 13:13 log started with `replay: left inputs OFF` and all 13 `left inputs copied` lines were empty; the 10 s
+  reports said `left inputs taken 0 / restored 0`. The saved `config.txt` had `stereo_replay_left_inputs = false` from an
+  earlier diagnostic, so the exact-only change was never exercised and the left replay read post inputs already
+  overwritten by the right eye. This is a permanent white title/menu eye, not a transition artifact.
+- Fix: per-eye left inputs are mandatory. `ReplaySetLeftInputs(0)` now logs a warning and keeps them on, the misleading
+  Debug toggle was removed, and Reset replay defaults rewrites the key to true. Old configs cannot disable the path.
+- Follow-up 13:21 run (left inputs correctly on, `taken 191/326/...`) still went white at startup and on every UI transition. The map copied only the two sub-resolution inputs (`1816x2148`, `908x1074`) during those spans and omitted the full-resolution input; the earlier working run copied 3-5 inputs including a full-resolution one. Exact-only had removed the fallback that supplied that input. The working run's `G` entries were therefore not merely redundant.
+- Fix: left-input copies are exact-only (`E` large, `e` small). Large inputs with no exact source are now snapshotted and restored from their real pre-right content; the `M/U/G` remembered/guessed paths were removed because they could still name the wrong transient and whiten the UI. Never disable per-eye left inputs. `replay: module build <date> <time>` identifies the loaded replay code.
+- History taint guard: a replay frame with no left-input copies now retires `g_histL/R` and the scene-history clones immediately, and the history is rebuilt when copies resume. Previously that frame could teach the left TAA/scene history the shared/right (white) image; it then persisted until a graphics or VRAM resize cleared the maps, which matches `recover after graphics switch`.
+- UI/menu white-noise left eye (13:37/13:45 dumps): the right composite contained the menu, all visible left inputs were exact, and the HUD strip was normal; the left eye was white noise. Snapshotting every range input made this worse: 879 MB/frame, `eWarnOutOfVRAM`, and a device hang during the dump (887A0006). Reverted to snapshotting only replay-written resources. The remaining suspect is the small shared post inputs (auto-exposure/luminance). They are now copied from the exact left source (`e` mapping) but never guessed; a right-eye exposure on a UI/menu graph can blow the left replay out to white. Full-frame dumps are also unusually heavy (many 60 MB readbacks); use `Dumplite` while diagnosing.
+- 13:58 lite dump: HUD/map image was correct, right eye normal (mean 2.9), left eye white (mean 249.6), small `e` inputs active, and the only large input was a remembered `M` full-resolution source. Added targeted snapshots for large inputs without an exact source and removed M/G copies. Expected snapshots ~600 MB, exact `E/e` maps only. Build marker 14:04:44.
+- 14:18 dump: menu left input now exact (`E` full-res + `e` small), `compL` mean 249.2 pure white, `compR` normal, HUD correct. Large-input snapshots pushed snapshots back to 899 MB; removed them. Added small buffer snapshots, `Lsaved` in Dumplite, and a rate-limited per-eye-DLSS reset on UI-target changes (the same state changing graphics settings clears). Build 14:23:42.
+- 14:38 Dumplite: `Lsaved` mean 9.7 and all `E/e` inputs normal, but `compL` is still pure white; the automatic UI per-eye reset fired twice and did not fix it. This rules out the saved DLSS image and stale per-eye routing. Added exact/snapshot handling for small 3D textures (colour-grading / tonemap LUTs), which were previously skipped entirely, plus small buffer snapshots. Build 14:41:16.
+- 14:50 dump: the menu frame copied only 908x1074 and 1816x2148; the full-resolution left input was absent. `dlss_Lsaved` was normal (16.4), so the post chain whitened from a missing full-resolution input. Fix: track large inputs with no exact source (`g_missingLarge`) and snapshot/restore only those, in addition to small buffers and 3D LUTs. Build 14:54:00.
+- 15:04 dump: full-res left input now present and exact, `Lsaved` normal 27.9, but `compL` still white. The white begins when the HUD layer activates and persists until an engine graph rebuild (SSR toggle). The HUD target (`ui`) was still eligible for replay snapshots/input restore; that can inject the grabbed/blanked UI/right content into the left post chain. Fix: exclude `ui` from `g_prevInputs`, snapshots and left-input copies. Build 15:09:53.
+- 15:12 dump after HUD-target exclusion: inputs exact (full-res + `e` mip chain), `Lsaved` normal 12.4, `compL` still white. Root cause remains in the left post-chain/HUD interaction; mod-level recovery does not touch the engine graph. Added a guaranteed fallback: View -> `Left eye = right (mono fallback)` (`left_eye_mono`), which publishes the right eye image to both. Do not automate SSR toggling yet; engine graph rebuild cannot be triggered safely from the mod.
+- 15:22 dump: no white (screen left mean 62.4 / right 31.9); the remaining character-menu purple/blue sparkle matches `fov_dlss_periphery_taa = false` with a 0.70 centre (log warns the outer 30% has no AA). Set `fov_dlss_periphery_taa = true` in config. Mono toggle now forces ReplayForceRecover on apply; `left_eye_mono` left false. Build 15:26:13.
+- Stable configuration (15:34 run): game Post Processing Low, `fov_dlss_periphery_taa = true`, `fov_dlss_periphery = false`, `left_eye_mono = false`, `stereo_replay_snapshot = 2`, `fov_dlss_width/height = 0.70`. Log shows stereo mode 2, 428 stereo replays, exact left inputs, ~360-500 MB snapshots, no white and no periphery sparkle. The white was controlled by Post Processing Low; the purple/blue sparkle was the no-AA periphery (TAA off). The code input changes were not sufficient on their own.
+## 2026-11-25 (night): fire / fireflies / floating specks differ between the eyes
+
+User (15:34 run = the stable configuration above): "fire effects and fireflies, floating specks in the air and other such
+effects are appearing some in one eye and some in the other eye to varying degrees".
+
+Not the views, not the replay content. The 15:34 log shows both eyes' data arriving correctly: `fbview: frame/pose pairing
+by camera` 373-411 matches per 10 s with avg distance <= 1.7 mm and 0 latency fallbacks; `sl: DLSS tag groups` SPLIT 0 and
+"evaluated on the other eye" 0; 383-450 stereo replays per 10 s, all published, `left inputs copied` exact every frame
+(full-resolution 3632x4296 f26 + the small mips); per-eye post history = 4 textures. The particle *geometry* is also not
+involved: each view renders its own transparent/particle passes, the replay only rebuilds the post chain after the
+upscaler.
+
+What these effects have in common is that they are 1-3 pixel, very bright (HDR) and additive, i.e. exactly what a temporal
+reconstruction cannot resolve consistently: the DLSS input is 1.5x smaller than the eye image (max quality; the 3840x2160
+run logged input 2560x1440), the game runs 36-42 fps against a 45 target on a 90 Hz Pimax Crystal, so a firefly is
+sub-pixel in the eye image AND about two thirds of the displayed frames are compositor reprojection / smart smoothing.
+Whether it survives is decided per eye by:
+- the centre DLSS history and jitter - independent per eye by design (`stereo_dlss_per_eye`), clamped/validated against
+  each view's own neighbourhood, so one eye keeps a speck the other rejects (classic DLSS fireflies);
+- our own periphery TAA (`fovdlss.cpp`, psComposite): 3x3 tonemap-space min/max clamp, blend 0.1 - a transient bright speck
+  outside the 0.70 centre is clamped away in one eye and kept in the other. Same mechanism as the 15:22 periphery sparkle
+  (`fov_dlss_periphery_taa`), and the `Tm()` helper is literally commented "HDR fireflies";
+- the engine's shared scene-side temporal buffers: per-view scene history is hard-off (`fbview.cpp:602`), so volumetric
+  fog / fire glow / denoiser / particle-lighting accumulation read the *other* view's history (Fix 10 found 16-18 such
+  textures: render/quarter-size depth, RGBA16F, R11G11B10 ...);
+- the runtime's per-eye reprojection of bright sprites that carry no usable depth / velocity, plus Pimax smart smoothing at
+  38 fps.
+
+Test matrix (config only, no rebuild) - each line isolates one of the four:
+- A `fov_dlss = 0` (or `fov_dlss_width/height = 1.0`): no periphery TAA. Mismatch only in the outer 30 % -> our TAA.
+- B `fov_dlss_taa_blend = 0.3` / `0.5`: less speck loss outside -> the clamp/blend is the knob.
+- C `fov_dlss_border = 1`: shows where the DLSS centre ends, to correlate the sparkle with the region.
+- D game upscaler FSR / XeSS (no Streamline): a different temporal filter -> how much is DLSS-specific.
+- E `left_eye_mono = 1`: identical image in both eyes. Mismatch gone -> the left replay's inputs; only reduced -> per-eye
+  reconstruction / reprojection.
+- F render scale down, or frame limit 0 until 60+ fps: sharp drop -> compositor reprojection.
+
+Code options, in order of risk:
+1. (small, `fovdlss.cpp`) sparkle-preserving clamp: if the current pixel's tonemapped value is well above the 3x3 max
+   (isolated bright point), bypass the clamp and blend more of the new frame in; or clamp against 5x5 min/max-variance
+   instead of min/max. Config key, default off until tested (it also lets SSR speckle through in the periphery).
+2. (medium, `replay.cpp`) per-view scene history v3: exclude depth (the right view's depth prepass runs before its DLSS
+   batch - v1 broke the right eye for exactly that reason) and UI-like targets; plan the swap at view 1's first READ after
+   view 0's last use and restore after view 1's last use. Then fog / volumetric / denoiser / particle-lighting history is
+   per eye instead of cross-eye. This is the only real fix for the shared scene-history part.
+3. (small, menu) an "effects heavy" profile: foveated centre 1.0 (full-eye DLSS, no periphery TAA), periphery off, render
+   scale / frame limit that holds >= 45 fps.
+Not fixable from the mod: the engine's own sub-pixel particle shading and the runtime's per-eye reprojection of sprites
+without depth.
+
+
+### Follow-up (user, same night): "fire is smaller in the left eye and larger in the right" - it is not the filters
+
+User: none of the filters (foveated DLSS, periphery TAA, blend, per-eye DLSS, frame rate) change it at all; the fire looks
+**smaller in the left eye, larger in the right eye**, "like effects/layers are being shared among left and right eye, not
+duplicated, missing parts per eye". That is not a temporal-filter signature (a filter changes how crisply a sprite is
+presented, not its size) - it is the signature of a **view-dependent layer that is built from the wrong eye's view state**,
+i.e. the effect is being mapped through the RIGHT eye's depth / projection into the LEFT eye's colour.
+
+Code facts that make that possible:
+- `replay.cpp:975-978`: the left-input substitution **explicitly excludes depth** ("no depth buffers: the right view's
+  depth is written in this batch after the left post work", test 087). Every depth-driven layer inside the replayed range
+  (soft/volumetric particles, fog/volumetric composite, SSAO/SSR/contact-shadow composite, refraction/heat haze) therefore
+  fades, clips and sizes itself against the RIGHT eye's depth - parts of the fire are eaten by occluders that sit at the
+  right eye's screen positions, which reads as "smaller / parts missing" in the left eye.
+- The engine does not even keep the two depths apart: the 15:34 log's `sl: ... depth texture changed eye 776 (10 s)` means
+  **every depth texture changed eye within the 10 s window** - the views ping-pong / alias the same depth resources
+  (same finding as the reverted Fix 11). By the time the left replay runs, the shared depth holds the right eye's content.
+- Per-view **constant buffers are invisible to the mod**: replay.cpp hooks only Reset / ResourceBarrier / CopyResource /
+  CopyTextureRegion / OMSetRenderTargets / Draw* / Dispatch / ClearRTV / CreateRTV. There is no CopyBufferRegion, no
+  root-signature / descriptor bind hook, so a cbuffer never shows up in `atStart` (constant buffers have no barriers) and
+  is never snapshotted - the file's own note at 1182 says buffers "stay shared with the right view". Projection / viewport /
+  texel size / camera position / softness / particle-scale constants used by the replayed effect passes are the right
+  eye's while the colour is the left eye's. Anything that converts world or view space to screen space with them comes out
+  at a different size/offset in the left eye, and parts fall outside the right eye's frustum/clip.
+- Everything the engine builds **once per frame outside the replayed range** (froxel volumetric volume for fog + fire glow,
+  half-resolution effects/particle buffers) is right-eye-only and is simply reused for the left eye - "shared layers".
+
+Type of effect: the family is view-dependent screen-space layers driven by the depth buffer and per-view constants -
+volumetric lighting/fog (fire glow, lit dust/embers, light shafts), soft/volumetric transparent particles, refraction /
+heat haze, and their composite. Not per-eye particle geometry (that is rendered correctly for both views).
+
+Decisive checks (no rebuild):
+- Put a solid occluder between the headset and the fire so part of the flame is behind geometry: if the SAME part is
+  visible in the left eye but cut away in the right (or vice versa), the shared-depth path is confirmed.
+- `dumpscreen.trigger` with the flame centred: compare the left/right crops; a scaled/shifted silhouette (not noise) is
+  the shared-view-state path.
+- `trace.trigger` / `hudtrace.trigger`: is the effect's pass inside [s..compEnd] (replayed -> wrong depth/constants), before
+  it (per view -> different cause), or is it a compute pass over a volume that runs once per frame (parse it out of the
+  range)?
+- `inputs.trigger`: confirm that no depth / no views-constant buffer appears among the replay inputs (expected: only the
+  colour mip chain, as in the 15:34 log).
+
+Fix candidates, in order:
+1. **Left-eye depth for the replay** (medium; same trick as `g_dlssOut[0] -> g_dlssOut[1]`): clone the left view's depth
+   (+ Hi-Z mips) right after the left view's last depth write - the `g_leftSnaps` / `leftTaken` machinery already exists and
+   just skips depth - and put it back over the depth resource before the left replay, restoring the right content after
+   (10-frame graveyard, exact-desc clone, COPY_SOURCE/COPY_DEST only, never DEPTH_WRITE). Then every depth-driven layer in
+   the range sees the left eye's geometry, which is where "smaller / missing parts" comes from.
+2. **Per-view constant buffers** (medium-hard): hook `CopyBufferRegion` (and the root-signature / CBV binds for the lists in
+   the range), attribute buffer writes to the phase (left / right evaluate) the way textures already are, snapshot the left
+   values at the left view's point and restore them before the replay. This is the general fix for "the effect uses the
+   other eye's projection/scale".
+3. Per-view scene history v3 (as above) for the genuinely temporal fog/denoiser buffers.
+4. If it turns out to be a once-per-frame volume, only re-dispatching it with left constants (hard) or disabling the effect
+   in the game's settings will remove the mismatch.
+
+Both 1 and 2 are testable only in the headset and must ship behind config keys with the old behaviour as default.
+
+### Implemented (2026-11-26): both fixes behind config keys, with diagnostics
+
+`stereo_replay_left_depth = 0|1` (menu: Debug -> "Left-eye depth for replay", default **0**)
+- At the left DLSS evaluate (the moment the left view's scene depth is complete and before the right view aliases it) the
+  depth Streamline tagged for the left evaluate (`dlDepth[lEval]`, state from `g_state`) is copied into a cached clone
+  (`g_depthL`, exact-desc, graveyard release).
+- Before the replayed range every **depth resource the range reads** (it must transition inside the range, so it is in
+  `atStart`; max 4, layout must match the left copy) is saved into `g_depthSave`, overwritten with the left depth and put
+  back into the state the range expects at its start. The right eye's content is restored right after the replay.
+- Cost: 3 depth copies per substituted target (~0.2 ms each at 3632x4296), 60 MB clone per depth.
+- Log: `depth: left view's depth <p> (<w>x<h> f<fmt> mips <n>) saved after list <l> of <n> (state <X>)` once per depth
+  layout, then `depth: left <p> (..., saved 1) | range depth reads N -> M substituted`. 10 s:
+  `replay: left-eye depth: N saved, N substituted into a range depth, N restored, N skipped (state / clone), N range
+  depths without a matching left copy`.
+- Reading it: `range depth reads 0` = the range never touches depth, so the effect is either per-view geometry or a
+  once-per-frame volume (this key cannot help). `reads N -> 0 substituted` with `skipped`/`without a matching left copy`
+  non-zero = the depth it reads has a different layout than the left view's depth (`stereo_replay_snapshot` clones were
+  the usual cause of that before, so report the two lines).
+
+`stereo_replay_view_consts = 0|1` (menu: Debug -> "Per-view constants (exp.)", default **0**)
+- New hooks: `ID3D12GraphicsCommandList::CopyBufferRegion` (`VT12_CL_CopyBufferRegion` in vtbl12.c) and the buffer case of
+  `CopyResource`. Every small buffer fill (buffer dimension, <= 2 MB) is recorded per command list with its offset/size.
+- Learning (`LearnViewConsts`, at Present): a buffer that **both** views filled in the same frame (bit 1 before the right
+  evaluate, bit 2 at/after it, phase from the list index vs `lEval`/`rEval`) is per-view state; kept 8 frames without the
+  pattern. Log `view consts: N per-view buffer(s) learned (N new): <p>; ...`.
+- Per frame: those buffers are copied out right after the left evaluate (`g_cbL`, while they still hold the left view's
+  values), substituted before the range (right content saved in `g_cbR`) and restored after it. Only buffers whose
+  resource state is known (`g_state`) are touched; 24 buffers / 8 MB per frame.
+- Log: `view consts: N buffer(s) captured, N KB (learned N) after the left evaluate`, `view consts: N of N learned
+  buffers substituted for the range (N KB)`. 10 s: `replay: view consts: N learned, N captured (N KB), N substituted,
+  N restored, N skipped (state / clone)`.
+- Reading it: `learned 0` = the engine does not fill constant buffers with CopyBufferRegion / CopyResource (CPU `Map`
+  rings are invisible to the mod) - then this key has nothing to do, and the remaining asymmetry is the engine's own
+  per-view data (or a once-per-frame pass). `skipped` high = buffers with no transition seen; they need the same
+  barrier-visible treatment as the post inputs.
+
+Test order: left depth first (cheap, one line), then view consts; both together only after each one's log has been read.
+Both default 0, so an old config.txt behaves exactly as before, and switching either off drops its clones.
+
+
+- Bloom-specific failure: bloom is a pyramid of small transient 2D textures; the right/UI graph aliases and overwrites them between the left evaluate and composite. With bloom off the left input copies drop to 0 MB; with bloom on one stale/white mip is upsampled into a white full-res left image, especially in UI menus. Added snapshots for every small 2D input at replay start (whole bloom pyramid, only a few MB) so the left post chain owns its mips. Build 20:17:18.
+
+## Camera offset (2026-11-26): closer third-person / first-person placement
+- New config keys `camera_forward`, `camera_right`, `camera_up` (menu View -> "Camera closer (m)" / "Camera up (m)" /
+  "Camera right (m)", applied live): `ShiftBase()` in fbview.cpp moves the whole rig in the game camera's own frame,
+  in game metres, forward = -row2 (towards what the game camera looks at). It is applied to `base` before ApplyPose
+  and to the previous-transform fallback, so both eyes and the motion vectors stay consistent; default 0 0 0 = the
+  game camera, no existing path changed. The pose ring stores the built entry's camera position, so pairing by camera
+  keeps matching bit-exactly with the offset in place (the offset is in the built transform, not added later).
+- The game does not expose its arm length to the view builder, so this is an absolute offset, not a scale. Estimate:
+  the default third-person arm is about 2 m on a human-sized character - 1.0-1.5 for "closer", step towards ~2.2 for
+  the head. Tune in game (the menu applies immediately, no restart).
+- What an offset can NOT fix (why first person stays experimental): the game aims, interacts and frames dialogue /
+  cutscenes with its OWN camera, so a large offset desyncs the reticle and interaction rays from what the eye sees,
+  and cutscene cameras get the same shift. The character is still drawn - at head height the head / hair mesh is in
+  front of the eye and the body is visible looking down. Hiding it needs a data change (mesh / material swap) or
+  skipping the character's draw calls in the command-list hook; true VR first person would also want the game camera's
+  yaw driven by the headset (input injection), not only used as the base frame.
+- Data route, no code: the Nexus "Centered Camera" mod (mods/713) is a Frosty Mod Manager patch of game data - open its
+  .fbmod in Frosty Editor to see which camera asset / fields it touches, then patch that asset's distance / offset.
+  That moves the game's own camera (aiming stays correct) but it breaks on game patches (reported after the March 2025
+  patch), conflicts with other camera mods, and cannot be tuned per headset. Both routes compose: the hook offsets
+  whatever the data says.
+- Compile-verified only (MSVC 19.5: fbview.cpp / config.cpp / menu.cpp), not yet tested in game.
+
+- Post-cutscene frame drops were an OOM thrash loop: `eWarnOutOfVRAM` reached 2809+, and `ReplayForceRecover()` ran nearly every frame, reallocating snapshots each time. Fixes: recover at most once per 2 s, pause snapshots for 180 frames after OOM, and snapshot only small bloom mips already seen in the previous frame instead of every first-seen transient. Build 21:05:38.
+- Bloom-on-at-load regression: bloom mips created in the first frames have no `g_prevInputs` identity, so `left inputs taken` stayed 0 and the left post chain remained white until bloom was toggled. Added exact current-batch copies for small 2D mips (bounded to 64), while keeping first-seen snapshot clones out. The HUD panel can be absent in a new area because `ReplayHudActive` needs a UI target and a =200-frame stereo streak; until then UI is painted into the eyes. Build 21:16:04.
+- HUD disappearing in a later area: `published ... 0 with HUD layer` for long runs and no `HUD target` lines. The exact matcher requires an output-size RGBA8 RT after the replay start; this area uses a different UI target/size. Added a relaxed full-screen RGBA8 fallback target and a `HUD target fallback` log. Build 21:23:26.
+- HUD anchor behavior: `hud_anchor=world` places the panel in the recentred OpenXR LOCAL space (fixed in the physical room), not in the game character/world. Because the game camera is head-tracked, a room-fixed panel can appear to follow/detach relative to the moving scene. `head` uses VIEW space; neither mode can follow the game world without game-camera world tracking. Microstutter spikes coincide with eWarnOutOfVRAM/recovery (`game post right eye 17.34 ms`, `frame period 84.38 ms`) and HUD target fallback changes, not the panel pose.
+- Experimental `hud_anchor = game`: HUD pose comes from the paired rendered-frame head/game-view pose (`FbViewHudPose`), placed distance/height in front of the current game view and converted from the recentred frame to LOCAL. Falls back to world if no paired pose. Select HUD -> Panel anchor -> Game view (experimental). Build 22:22:28.
+- Experimental `hud_anchor = gamebase`: camera-fixed HUD. Captures the game-camera base pose at activation, then ignores the HMD pose and applies only game-camera translation/yaw (right stick) to the panel. Menu: HUD -> Panel anchor -> Game camera (right stick). Existing `game` remains HMD-relative. Build 16:23:09 (Nov 26).
+- Optional replay snapshot experiments (2026-11-26, default off): `stereo_replay_snapshot_epoch` ties snapshot clones to a frame-graph generation (composite / UI target / DLSS outputs / replay boundaries); clones from an older graph are retired instead of restored. `stereo_replay_snapshot_rbw` snapshots only resources the replay reads before it first writes them, so fully overwritten bloom/effect targets skip the pre-range copy. Both are exposed in Debug and leave the existing `stereo_replay_snapshot = 2` path unchanged by default. Diagnostics: `replay: snapshot graph epoch ...` and the 10 s `replay: snapshot policy: ...` line.
+- Graph-epoch follow-up (2026-11-27): the first signature included the rotating composite/DLSS pointers and list bounds, so it changed several times per frame (e.g. 283 epochs / 7691 clone retirements in 10 s) and caused lag, OOM and missing HUD layers. The signature now uses only the UI target and stable output/composite descriptors. Snapshot epochs are also scoped to `g_snaps` / `g_leftSnaps`, not history/depth/constant clones.
+- Eye health probe / Fast + auto-recover (2026-11-27, default off): `stereo_replay_eye_probe` reads a 64x64 sample (4x4 tiles) of the left and right composites every 30 frames via a 16 KB readback per eye and logs mean / variance / black / white / diff. `stereo_replay_snapshot_auto` starts at snapshots 0; after two bad health samples it calls ReplayForceRecover, switches to 2 for up to 8 samples, and returns to 0 after three healthy samples. Logs: `replay: eye health ...` and `replay: eye health failed ... / recovered ...`.
+- Auto-recovery follow-up (2026-11-27, build 14:37): the first version flapped every ~2 s because it returned to 0 after three healthy samples while the same graph was known to need 2. It now latches 2 for the current graph key (UI target + output size), treats both-black/both-white samples as unknown instead of healthy, and only retries 0 after the graph changes and three further healthy samples.

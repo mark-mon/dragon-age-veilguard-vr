@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Signature resolver - see resolver.h. Cache: DAVGVR\offsets.txt, one [exe size timestamp] section per game build;
 // a section that does not match the running exe is ignored, so stale entries never apply to another build. Entries
 // may be filled in by hand (rva:0x...) when a signature fails after a game patch.

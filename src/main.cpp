@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 // Dragon Age: The Veilguard VR - entry point.
 // Loaded by "Dragon Age The Veilguard.exe" as version.dll (see proxy.cpp).
 #include <windows.h>
@@ -34,6 +37,7 @@ static DWORD WINAPI InitThread(void*) {
     MH_STATUS s = MH_Initialize();
     if (s != MH_OK && s != MH_ERROR_ALREADY_INITIALIZED) { LOGE("MH_Initialize failed: %d", (int)s); return 0; }
     CrashInstallExitHooks();
+    CrashResolveGuard();
     fovdlss::Install();
     const bool waitDev = G().cfg.GetBool("hook_dx12", true) && Dx12HookCreateDevice();
     if (G().cfg.GetBool("hook_streamline", true)) {

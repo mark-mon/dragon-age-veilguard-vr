@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // Multi-name proxy: the same DLL works as dinput8.dll or version.dll (rename the file).
 // At load it reads its own file name and forwards every export to the system DLL of that name.
 // Exports for all supported names are present in every copy; unused ones are never called.

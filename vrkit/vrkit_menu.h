@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // vrkit - in-game settings menu for VR mods (D3D11).
 // Draws the options registered in vrkit::Options with Dear ImGui into an off-screen texture. The host
 // shows that texture in the headset (an OpenXR quad layer) and calls Update() once per frame on the

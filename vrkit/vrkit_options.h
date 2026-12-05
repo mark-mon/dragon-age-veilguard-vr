@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR) - GPL-3.0, see LICENSE
+
 // vrkit - reusable pieces for VR game mods (D3D11 + OpenXR).
 // Option registry: one list of user settings that the in-game menu shows and edits, and that is written
 // back to the mod's key = value config file. The host keeps its own parser and settings struct; it

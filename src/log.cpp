@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mark-mon (Dragon Age: The Veilguard VR); includes changes Copyright (C) 2026 Indath - GPL-3.0, see LICENSE
+
 #include "log.h"
 #include <cstdio>
 #include <share.h>
@@ -58,6 +61,26 @@ void LogWrite(int level, const char* fmt, ...) {
 
 void LogFlush() {
     if (g_file) { EnterCriticalSection(&g_cs); fflush(g_file); LeaveCriticalSection(&g_cs); }
+}
+
+// Crash path (2026-11-25): a fatal exception handler must not block on g_cs - the crashed thread may be the one that
+// holds it (the exception can arrive inside LogWrite). TryEnter keeps the normal path ordered; when the lock is taken
+// the line is written anyway (the process is going down, so a torn line is acceptable and far better than a hang).
+void LogWriteCrash(int level, const char* fmt, ...) {
+    if (!g_file) return;
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    bool locked = g_csInit && TryEnterCriticalSection(&g_cs) != 0;
+    fprintf(g_file, "%02d:%02d:%02d.%03d [%s] [%5lu] %s\n", st.wHour, st.wMinute, st.wSecond,
+            st.wMilliseconds, kNames[level < 0 ? 0 : (level > 4 ? 4 : level)], GetCurrentThreadId(), buf);
+    fflush(g_file);
+    if (locked) LeaveCriticalSection(&g_cs);
 }
 
 } // namespace davg
