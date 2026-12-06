@@ -894,3 +894,28 @@ Both default 0, so an old config.txt behaves exactly as before, and switching ei
 - Graph-epoch follow-up (2026-11-27): the first signature included the rotating composite/DLSS pointers and list bounds, so it changed several times per frame (e.g. 283 epochs / 7691 clone retirements in 10 s) and caused lag, OOM and missing HUD layers. The signature now uses only the UI target and stable output/composite descriptors. Snapshot epochs are also scoped to `g_snaps` / `g_leftSnaps`, not history/depth/constant clones.
 - Eye health probe / Fast + auto-recover (2026-11-27, default off): `stereo_replay_eye_probe` reads a 64x64 sample (4x4 tiles) of the left and right composites every 30 frames via a 16 KB readback per eye and logs mean / variance / black / white / diff. `stereo_replay_snapshot_auto` starts at snapshots 0; after two bad health samples it calls ReplayForceRecover, switches to 2 for up to 8 samples, and returns to 0 after three healthy samples. Logs: `replay: eye health ...` and `replay: eye health failed ... / recovered ...`.
 - Auto-recovery follow-up (2026-11-27, build 14:37): the first version flapped every ~2 s because it returned to 0 after three healthy samples while the same graph was known to need 2. It now latches 2 for the current graph key (UI target + output size), treats both-black/both-white samples as unknown instead of healthy, and only retries 0 after the graph changes and three further healthy samples.
+
+## 2026-12-06 - Stereo Rebuild (vr_mode = rebuild), stage 30
+
+Port of the CDVR 1.4.x "Stereo Rebuild" idea (GOTGVR AER-infill lineage; notes `sharedtools\fast_aer\CDVR_Stereo_Rebuild_Notes.md`),
+"Left every frame" variant first - no DLSS history / jitter / eye-pairing problems, and no left-eye replay at all.
+
+- fbview: Mode::Rebuild renders ONE view with the left eye's pose and symmetric frustum (no appended view); the pose
+  ring's eye 1 = right eye pose + its symmetric frustum (as native stereo renders it).
+- slhook: the DLSS depth tag (resource, state, extent; per command list + newest, references held) and the frame's
+  near / far (SL constants, 0.06 / 20000.1) are noted; inside the evaluate (before it runs) `rebuild::CaptureDepth`
+  CopyResources the depth (R32G8X24 = f19, game state E0, render size 1100x1152 at 2200x2304 output) into a 2-slot ring
+  on the game's own list - only barriers + a copy, no pipeline state touched.
+- replay_classic mode 2 (`RebuildBatch`): the composite batch runs as is with the HUD grabbed / blanked (same HUD-target
+  rule as stereo), the composite is copied to our texture, and `rebuild::Record` runs Clear / Splat / Resolve compute
+  on our own list into a UAV copy of the composite format (R10G10B10A2). Pairing: the newest capture whose list was
+  submitted (queue order = GPU order); poses by the frame's left camera (FbViewStereoPosesForCam). No depth -> the left
+  image in both eyes from the left pose (mono), never nothing.
+- Cameras: all in the left eye's camera space; right eye = OpenXR L->R eye transform x world_scale (logged: offset
+  0.0630 0 0 m). Depth -> view distance: reversed Z, z = n f / (d (f - n) + n).
+- Resolve: 4 nearest map texels, the one the drawn eye's depth agrees with best (7 %); cracks from the farthest 3x3
+  neighbour; gaps: farthest key in rings 2..96 texels, looked up at THAT texel's own ray / depth (CDVR trap 2).
+- Test 181 (dev PC, main menu scene): every frame rebuilt (2902 / 10 s, 0 stale / failed); L-R disparity at 6 patches
+  -4 -2 -1 -6 -3 -1 px vs native stereo -4 -2 -1 -7 -3 -1 px; ~4.5 % of right-eye pixels are gap fill (thin outlines at
+  foliage / object edges); game frames ~2-3x native stereo on the dev PC (noisy windows). Menu: View > Mode > Stereo
+  Rebuild; Debug > Rebuild: tint filled gaps. Not yet tried: gameplay, cutscenes, 5090, Alternate mode.
