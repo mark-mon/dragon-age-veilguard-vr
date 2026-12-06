@@ -31,6 +31,7 @@ set(SRC
     src/replay.cpp
     src/replay_classic.cpp
     src/replay_v2.cpp
+    src/rebuild.cpp
     src/slhook.cpp
     src/fovdlss.cpp
     src/vrs.cpp

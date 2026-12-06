@@ -21,7 +21,7 @@ if "%NOMENU%"=="1" (
 )
 
 set SRC=src\main.cpp src\proxy.cpp src\log.cpp src\config.cpp src\crash.cpp src\modwatch.cpp src\dx12_hooks.cpp ^
- src\triggers.cpp src\xr_host.cpp src\fbview.cpp src\replay.cpp src\replay_classic.cpp src\replay_v2.cpp src\slhook.cpp src\fovdlss.cpp src\vrs.cpp ^
+ src\triggers.cpp src\xr_host.cpp src\fbview.cpp src\replay.cpp src\replay_classic.cpp src\replay_v2.cpp src\rebuild.cpp src\slhook.cpp src\fovdlss.cpp src\vrs.cpp ^
  src\resolver.cpp src\gameguards.cpp src\window_size.cpp src\dred.cpp src\limiter.cpp src\vtbl12.c %MENU_SRC% ^
  third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c ^
  third_party\minhook\src\hde\hde64.c

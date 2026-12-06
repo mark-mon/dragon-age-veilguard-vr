@@ -34,6 +34,23 @@ Every source file in `src/` and `vrkit/` carries an `SPDX-License-Identifier: GP
 - **Cheeky Foveated DLSS** (<https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS>, GPL-3.0) - the foveated-DLSS
   approach is based on that project. `src/fovdlss.cpp` is an independent implementation on the public NVIDIA NGX API;
   no code was copied from it.
+- **Stereo Rebuild** (`src/rebuild.cpp`, `vr_mode = rebuild`) - the method (forward splat of the drawn eye's depth into
+  the other eye, then a resolve that looks each pixel up in the drawn eye, with gaps filled from the background side)
+  follows **Rift Apart VR**'s "Frame Warp, Depth Based" by scubasteve2365 (<https://github.com/scubasteve2365/RiftApartVR>,
+  MIT licence, notice below) as ported to **Crimson Desert VR** (<https://github.com/mark-mon/crimson-desert-vr>) and its
+  1.4.x "Stereo Rebuild" (left-every-frame gap fill). The shader in `src/rebuild.cpp` was written for this mod.
+
+      RiftApartVR - Copyright (c) 2026 scubasteve2365 - MIT License
+      Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+      documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+      the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+      to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above
+      copyright notice and this permission notice shall be included in all copies or substantial portions of the
+      Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+      LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+      SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+      OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+      DEALINGS IN THE SOFTWARE.
 
 **Changes by Indath (fork https://github.com/Indath/dragon-age-veilguard-vr, 2026-11-17 to 2026-12-05), merged in 1.0.4:**
 

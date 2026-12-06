@@ -24,6 +24,7 @@
 #include "fovdlss.h"
 #include "vrs.h"
 #include "slhook.h"
+#include "rebuild.h"
 #include "globals.h"
 #include "log.h"
 #include "crash.h"
@@ -58,7 +59,8 @@ static PFN_BuildViews o_Build;
 static PFN_SetupView  o_Setup;
 
 // ---------------------------------------------------------------- config
-enum class Mode { Flat = 0, Head = 1, Stereo = 2 };
+enum class Mode { Flat = 0, Head = 1, Stereo = 2, Rebuild = 3 };   // Rebuild: one view (left eye), right eye rebuilt from depth (rebuild.cpp)
+static std::atomic<int> c_stereoKind{2};   // the per-eye mode F8 returns to (Stereo or Rebuild, from vr_mode)
 static std::atomic<int> c_mode{(int)Mode::Flat};
 static std::atomic<bool> c_level{true};
 static float c_worldScale = 1.0f;        // game metres per real metre
@@ -231,7 +233,8 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             Xf game = ReadXf(xf);
             Xf base = ShiftBase(c_level ? Level(game) : game);
             bool stereo = mode == Mode::Stereo;
-            Xf now = ApplyPose(base, stereo ? eyes[0].pose : head, c_worldScale);
+            const bool rebuild = mode == Mode::Rebuild;   // left eye only, its own frustum; the right eye is rebuilt
+            Xf now = ApplyPose(base, (stereo || rebuild) ? eyes[0].pose : head, c_worldScale);
             WriteXf(xf, now);
             if (stereo) {
                 // Right eye: same camera parameters, right eye pose; appended as a second view after the build.
@@ -281,7 +284,7 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
                 tl = (std::max)(tl, std::tan(-eyes[i].fov.angleLeft)); tr = (std::max)(tr, std::tan(eyes[i].fov.angleRight));
             }
             float ty = (std::max)(tu, td), tx = (std::max)(tl, tr);
-            if (stereo) {   // left eye: its own symmetric frustum
+            if (stereo || rebuild) {   // left eye: its own symmetric frustum
                 ty = (std::max)(std::tan(eyes[0].fov.angleUp), std::tan(-eyes[0].fov.angleDown));
                 tx = (std::max)(std::tan(-eyes[0].fov.angleLeft), std::tan(eyes[0].fov.angleRight));
             }
@@ -298,6 +301,13 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             XrFovf f{-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty)};
             for (int i = 0; i < 2; i++) { fp.eyes[i].pose = head; fp.eyes[i].fov = f; }
             if (stereo) { fp.eyes[0].pose = eyes[0].pose; fp.eyes[1].pose = t_right.pose; fp.eyes[1].fov = t_right.fov; fp.sbs = t_sbsOk; }
+            if (rebuild) {   // the rebuilt right eye: its pose and its own symmetric frustum (as native stereo renders it)
+                fp.eyes[0].pose = eyes[0].pose;
+                float tyR = (std::max)(std::tan(eyes[1].fov.angleUp), std::tan(-eyes[1].fov.angleDown));
+                float txR = (std::max)(std::tan(-eyes[1].fov.angleLeft), std::tan(eyes[1].fov.angleRight));
+                fp.eyes[1].pose = eyes[1].pose;
+                fp.eyes[1].fov = {-std::atan(txR), std::atan(txR), std::atan(tyR), -std::atan(tyR)};
+            }
             { std::lock_guard<std::mutex> l(g_ringMu); g_ring[t_serial % kRing] = fp; }
             g_newestMain = t_serial;
             uint64_t a = g_applied.fetch_add(1);
@@ -474,13 +484,14 @@ static void PollModeKey() {
     if (k && !down) {
         DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         if (pid == GetCurrentProcessId()) {
-            // stereo -> head -> flat -> stereo
+            // stereo (or rebuild) -> head -> flat -> stereo (or rebuild)
             int m = c_mode.load();
-            int n = m == (int)Mode::Stereo ? (int)Mode::Head : m == (int)Mode::Head ? (int)Mode::Flat : (int)Mode::Stereo;
+            int n = (m == (int)Mode::Stereo || m == (int)Mode::Rebuild) ? (int)Mode::Head : m == (int)Mode::Head ? (int)Mode::Flat : c_stereoKind.load();
             c_mode = n;
             SlHookEnable(n == (int)Mode::Stereo && G().cfg.GetBool("stereo_dlss_per_eye", true));
-            ReplaySetMode(n == (int)Mode::Stereo && !c_sbs && G().cfg.GetBool("stereo_replay", true) ? 1 : 0);
-            LOGI("F8: vr_mode -> %s", n == (int)Mode::Stereo ? "stereo" : n == (int)Mode::Head ? "head" : "flat");
+            SlHookSetRebuild(n == (int)Mode::Rebuild);
+            ReplaySetMode(n == (int)Mode::Rebuild ? 2 : n == (int)Mode::Stereo && !c_sbs && G().cfg.GetBool("stereo_replay", true) ? 1 : 0);
+            LOGI("F8: vr_mode -> %s", n == (int)Mode::Stereo ? "stereo" : n == (int)Mode::Rebuild ? "rebuild" : n == (int)Mode::Head ? "head" : "flat");
         }
     }
     down = k;
@@ -494,11 +505,13 @@ void FbViewOnPresent() {
     uint64_t want = s - c_latency;
     FramePose fp;
     { std::lock_guard<std::mutex> l(g_ringMu); fp = g_ring[want % kRing]; }
-    if ((Mode)c_mode.load() == Mode::Stereo && !fp.sbs) return;   // stereo frames are published by the replay
+    if (((Mode)c_mode.load() == Mode::Stereo || (Mode)c_mode.load() == Mode::Rebuild) && !fp.sbs) return;   // stereo frames are published by the replay
     if (fp.valid && fp.serial == want) XrHostSetFramePose(fp.eyes, fp.sbs);
 }
 
-int FbViewMode() { int m = c_mode.load(); return m == (int)Mode::Stereo ? 2 : m == (int)Mode::Head ? 1 : 0; }
+int FbViewMode() { int m = c_mode.load(); return (m == (int)Mode::Stereo || m == (int)Mode::Rebuild) ? 2 : m == (int)Mode::Head ? 1 : 0; }
+bool FbViewRebuild() { return c_mode.load() == (int)Mode::Rebuild; }
+float FbViewWorldScale() { return c_worldScale; }
 
 bool FbViewStereoPoses(XrHostEye eyes[2]) {
     uint64_t s = g_buildSerial.load();
@@ -631,7 +644,9 @@ void FbViewApplyConfig() {
     GameGuardsApplyConfig();
     FbViewResetHudAnchor();
     std::string m = G().cfg.GetStr("vr_mode", "stereo");
-    c_mode = m == "flat" ? (int)Mode::Flat : m == "stereo" ? (int)Mode::Stereo : (int)Mode::Head;
+    c_mode = m == "flat" ? (int)Mode::Flat : m == "stereo" ? (int)Mode::Stereo : m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Head;
+    c_stereoKind = m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Stereo;
+    rebuild::ApplyConfig();
     c_level = G().cfg.GetBool("level_camera", true);
     c_worldScale = G().cfg.GetFloat("world_scale", 1.0f);
     c_camFwd = G().cfg.GetFloat("camera_forward", 0.0f);
@@ -660,6 +675,7 @@ void FbViewApplyConfig() {
          G().cfg.GetBool("stereo_replay_snapshot_auto", false) ? 1 : 0);
     const bool perEye = G().cfg.GetBool("stereo_dlss_per_eye", true);
     SlHookEnable(c_mode.load() == (int)Mode::Stereo && perEye);
+    SlHookSetRebuild(c_mode.load() == (int)Mode::Rebuild);
     { fovdlss::Config fc; fc.enabled = G().cfg.GetBool("fov_dlss", true);
       fc.width = G().cfg.GetFloat("fov_dlss_width", 0.6f); fc.height = G().cfg.GetFloat("fov_dlss_height", 0.6f);
       fc.periphDlss = G().cfg.GetBool("fov_dlss_periphery", false);
@@ -688,7 +704,7 @@ void FbViewApplyConfig() {
     { std::string h = G().cfg.GetStr("hud_layer", "1");   // 0 / 1 (menu writes false / true), 2 / 3 debug modes
       ReplaySetHudLayer(h == "true" ? 1 : h == "false" ? 0 : atoi(h.c_str())); }
     ReplaySetDebug(G().cfg.GetInt("stereo_replay_debug", 0), G().cfg.GetInt("stereo_replay_start_shift", perEye ? 1 : 0));
-    ReplaySetMode(c_mode.load() == (int)Mode::Stereo && !c_sbs && G().cfg.GetBool("stereo_replay", true) ? 1 : 0);
+    ReplaySetMode(c_mode.load() == (int)Mode::Rebuild ? 2 : c_mode.load() == (int)Mode::Stereo && !c_sbs && G().cfg.GetBool("stereo_replay", true) ? 1 : 0);
     LOGI("fbview config: vr_mode %s, level_camera %d, world_scale %.2f, pose_latency_frames %d, fake yaw %.1f, camera offset fwd %.2f right %.2f up %.2f m",
          m.c_str(), (int)c_level.load(), c_worldScale, c_latency, c_fakeYawDeg, c_camFwd, c_camRight, c_camUp);
 }

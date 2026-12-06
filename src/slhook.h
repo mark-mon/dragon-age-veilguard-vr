@@ -13,5 +13,6 @@ void SlHookSetOutputs(void* left, void* right);   // replay: this frame's DLSS o
 uint64_t SlHookRemapped();
 void SlHookReport();
 void SlHookLogConstants(int n);
+void SlHookSetRebuild(bool on);   // Stereo Rebuild: copy the DLSS depth at each evaluate (rebuild.cpp)
 void SlHookLearnDepthEye(void* depth, int eye);   // replay: the depth texture of the DLSS evaluate executed 1st / 2nd in a frame
 }

@@ -62,6 +62,7 @@ struct MenuCfg {
     bool swapEyes = false;
     bool monoLeft = false;
     int divider = 0;
+    bool rebuildDebug = false;   // rebuild_debug_view: tint the pixels the drawn eye could not see
 } M;
 vrkit::menu::Placement g_place;
 bool g_ok = false;
@@ -76,7 +77,7 @@ void ApplyAll() {
 }
 void ApplyPlacement() { g_place.anchor = M.menuAnchor == "head" ? 1 : 0; }
 
-const char* ModeName() { int m = FbViewMode(); return m == 2 ? "stereo" : m == 1 ? "head" : "flat"; }
+const char* ModeName() { int m = FbViewMode(); return m == 2 ? (FbViewRebuild() ? "rebuild" : "stereo") : m == 1 ? "head" : "flat"; }
 
 std::string Status() {
     static DWORD t0 = GetTickCount(); static uint64_t f0 = ReplayFrameCount(); static float fps = 0;
@@ -95,6 +96,7 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     vrkit::SetLog([](const char* m) { LOGI("%s", m); });
     Config& c = G().cfg;
     M.vrMode = c.GetStr("vr_mode", "stereo");
+    M.rebuildDebug = c.GetInt("rebuild_debug_view", 0) != 0;
     M.worldScale = c.GetFloat("world_scale", 1.0f);
     M.latency = c.GetInt("pose_latency_frames", 1);
     M.level = c.GetBool("level_camera", true);
@@ -141,9 +143,12 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     auto apply = [] { ApplyAll(); };
     auto applyMono = [] { ApplyAll(); ReplayForceRecover(); LOGI("menu: mono-left toggled - replay state reset"); };
     // View
-    auto& mode = o.AddChoice("View", "vr_mode", "Mode", &M.vrMode, {"stereo", "head", "flat"},
-                             "stereo: native per-eye 3D. head: one image, head tracked. flat: virtual screen.\nF8 cycles too.", apply);
-    mode.choiceLabels = {"Stereo (3D)", "Head tracked (mono)", "Flat screen"};
+    auto& mode = o.AddChoice("View", "vr_mode", "Mode", &M.vrMode, {"stereo", "rebuild", "head", "flat"},
+                             "stereo: native per-eye 3D (the game draws both eyes).\n"
+                             "rebuild: Stereo Rebuild - the game draws the left eye only and the right eye is rebuilt from its\n"
+                             "depth: much faster, but edges of near objects can show small artifacts. Needs DLSS.\n"
+                             "head: one image, head tracked. flat: virtual screen. F8 cycles too.", apply);
+    mode.choiceLabels = {"Stereo (3D)", "Stereo Rebuild (faster)", "Head tracked (mono)", "Flat screen"};
     o.AddFloat("View", "world_scale", "World scale", &M.worldScale, 0.25f, 4.0f, 0.05f, 2,
                "Game metres per real metre. Higher = the world looks smaller, depth stronger.", apply);
     o.AddInt("View", "pose_latency_frames", "Pose latency (frames)", &M.latency, 0, 4, 1,
@@ -229,6 +234,9 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
         G().cfg.Set("stereo_replay_left_inputs", "true");   // overwrite a stale diagnostic value; per-eye inputs are mandatory
         ApplyAll(); LOGI("menu: replay diagnostics reset (stereo on, history on, per-eye inputs on, snapshots 2, shift 1, left DLSS)");
     }, "Restores: native stereo replay On, per-eye history On, per-eye inputs On, snapshots 2, start shift 1, left DLSS image.");
+    o.AddBool("Debug", "rebuild_debug_view", "Rebuild: tint filled gaps", &M.rebuildDebug,
+              "Stereo Rebuild only: the right-eye pixels the left eye could not see are tinted (blue: background\n"
+              "stretched over the gap, purple: nothing found nearby).", apply);
     o.AddAction("Debug", "Recover left eye / replay", [] { ReplayForceRecover(); },
                 "Clears every replay snapshot, temporal history, descriptor/state cache and saved left-DLSS copy, then rebuilds them next frame.\nUse this if the left eye turns white/stale after a menu or cutscene.");
     auto& reng = o.AddChoice("Debug", "stereo_replay_engine", "Left-eye replay engine", &M.replayEngine, {"classic", "v2"},

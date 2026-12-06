@@ -34,6 +34,7 @@
 #include "fovdlss.h"
 #include "vrs.h"
 #include "slhook.h"
+#include "rebuild.h"
 #include "globals.h"
 #include "log.h"
 #include "../third_party/minhook/include/MinHook.h"
@@ -234,7 +235,7 @@ static std::unordered_map<ID3D12Resource*, Snap> g_histL, g_histR;   // left's /
 static std::unordered_map<ID3D12Resource*, bool> g_histLValid;
 static int g_histLogs = 3;
 static int g_idLogs = 4;   // DLSS identification detail for the first stereo batches (after start / each size change)
-static std::atomic<int> g_mode{0};             // 0 off, 1 replay stereo
+static std::atomic<int> g_mode{0};             // 0 off, 1 replay stereo, 2 stereo rebuild (one view, rebuild.cpp)
 static std::atomic<bool> g_stereoFrame{false}; // fbview: this frame renders two views (set at present of the frame)
 static bool g_didReplay = false;
 static bool g_leftSaved = false;
@@ -677,6 +678,7 @@ bool ReplayOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* li
     g_realEcl = realEcl;
     if (!g_track.load()) return false;
     std::lock_guard<std::recursive_mutex> execLock(g_execMu);
+    if (g_mode.load() == 2) rebuild::OnSubmit(lists, n);   // the newest depth capture submitted (queue order = GPU order)
     int k = g_eclInFrame++;
     // Snapshot this batch's events.
     std::vector<std::vector<Ev>> evs(n);
@@ -789,6 +791,104 @@ bool ReplayOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* li
     return handled;
 }
 
+// ---------------------------------------------------------------- Stereo Rebuild (mode 2)
+// One view per frame (fbview: the left eye). The batch that renders the composite runs as the game made it - with the HUD
+// grabbed and blanked first, as in native stereo - then the composite (the left eye) is copied out and the right eye is
+// rebuilt from it and the frame's depth (rebuild.cpp). Without a depth capture (no DLSS) the left image goes to both
+// eyes from the left eye's pose (mono) instead of nothing.
+static ID3D12Resource* g_rbOut = nullptr; static D3D12_RESOURCE_DESC g_rbOutDesc{};
+static std::atomic<uint64_t> s_rbFrames{0}, s_rbRebuilt{0}, s_rbMono{0}, s_rbNoPose{0}, s_rbNoComp{0};
+static bool EnsureRebuildOut(ID3D12Resource* like) {
+    D3D12_RESOURCE_DESC d = Desc(like);
+    if (g_rbOut && g_rbOutDesc.Width == d.Width && g_rbOutDesc.Height == d.Height && g_rbOutDesc.Format == d.Format) return true;
+    if (g_rbOut) { g_grave.push_back({g_frameNo, g_rbOut}); g_rbOut = nullptr; }   // frames in flight may still read it
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = d; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; rd.MipLevels = 1; rd.Alignment = 0; rd.DepthOrArraySize = 1;
+    if (FAILED(R.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&g_rbOut))) {
+        LOGE("rebuild: right-eye texture %llux%u fmt %d failed", (unsigned long long)d.Width, d.Height, (int)d.Format);
+        g_rbOut = nullptr; return false;
+    }
+    g_rbOutDesc = d;
+    g_rbOut->SetName(L"davgvr rebuilt eye");
+    LOGI("rebuild: right-eye texture %llux%u fmt %d", (unsigned long long)d.Width, d.Height, (int)d.Format);
+    return true;
+}
+static bool RebuildBatch(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists, PFN_ECL realEcl, std::vector<std::vector<Ev>>& evs,
+                         ID3D12Resource* comp, int compStart, int compEnd) {
+    auto apply = [&](int from, int to) { for (int i = from; i < to; i++) for (auto& e : evs[i]) if (e.kind == 0) g_state[e.res] = e.after; };
+    if (!comp || compStart < 0 || compEnd < compStart || g_didReplay) {
+        if (comp && compStart >= 0 && !g_didReplay) s_rbNoComp++;
+        apply(0, (int)n); realEcl(q, n, lists); return true;
+    }
+    // HUD target: as in native stereo (output-size RGBA8 that enters RENDER_TARGET in this batch and still is one when the
+    // composite list starts), only in steady state
+    ID3D12Resource* ui = nullptr;
+    if (g_hudLayer.load() && g_stereoStreak >= 200) {
+        int best = -1;
+        std::unordered_map<ID3D12Resource*, uint32_t> last; std::unordered_map<ID3D12Resource*, int> enteredRt;
+        for (int i = 0; i < compStart; i++)
+            for (auto& e : evs[i]) {
+                if (e.kind != 0 || !IsUiLike(e.res)) continue;
+                last[e.res] = e.after;
+                if (e.after == D3D12_RESOURCE_STATE_RENDER_TARGET) enteredRt[e.res] = i;
+            }
+        for (auto& kv : enteredRt)
+            if (last[kv.first] == D3D12_RESOURCE_STATE_RENDER_TARGET && kv.second > best) { best = kv.second; ui = kv.first; }
+        if (ui && (!EnsureRes(q, nullptr) || !EnsureHud(ui))) ui = nullptr;
+        static int logs = 0; static ID3D12Resource* lastUi = (ID3D12Resource*)1;
+        if (ui != lastUi && logs < 40) { logs++; LOGI("rebuild: HUD target %p (list %d, composite %d..%d)", ui, best, compStart, compEnd); }
+        lastUi = ui;
+    }
+    if (ui) {
+        if (compStart > 0) realEcl(q, (UINT)compStart, lists);
+        if (!RunOwnList(q, [&](ID3D12GraphicsCommandList* l) { HudGrabAndBlank(l, ui, D3D12_RESOURCE_STATE_RENDER_TARGET, true); })) ui = nullptr;
+        realEcl(q, n - (UINT)compStart, lists + compStart);
+    } else realEcl(q, n, lists);
+    apply(0, (int)n);
+    const uint32_t compState = g_state.count(comp) ? g_state[comp] : (uint32_t)D3D12_RESOURCE_STATE_COMMON;
+    s_rbFrames++;
+    if (compState != D3D12_RESOURCE_STATE_COMMON) {
+        static bool warned = false;
+        if (!warned) { warned = true; LOGW("rebuild: composite target ends in state %X, not COMMON - not published", compState); }
+        return true;
+    }
+    XrHostEye eyes[2];
+    const bool pose = g_frameCamValid ? (FbViewNoteStamp(g_frameStamp), FbViewStereoPosesForCam(g_frameCam, eyes))
+                                      : g_pairStamp.load() ? FbViewStereoPosesForSerial(g_frameStamp, eyes) : FbViewStereoPoses(eyes);
+    if (!pose) { s_rbNoPose++; return true; }
+    if (!EnsureRes(q, comp) || !EnsureRebuildOut(comp)) return true;
+    bool rebuilt = false;
+    const uint32_t kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    bool ok = RunOwnList(q, [&](ID3D12GraphicsCommandList* l) {
+        Barrier(l, comp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(l, R.right, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyResource(R.right, comp);
+        Barrier(l, R.right, D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+        Barrier(l, comp, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        rebuilt = rebuild::Record(l, R.right, g_rbOut, eyes, FbViewWorldScale());
+        Barrier(l, R.right, kRead, D3D12_RESOURCE_STATE_COMMON);
+    });
+    if (!ok) return true;
+    g_didReplay = true;   // a stereo frame (HUD layer streak, menu status)
+    ID3D12Resource* hud = ui && g_hudLayer.load() != 3 ? R.hud : nullptr;
+    if (rebuilt) {
+        const bool sw = g_swapEyes.load();
+        if (XrHostPublishStereo(q, sw ? g_rbOut : comp, sw ? comp : g_rbOut, D3D12_RESOURCE_STATE_COMMON, eyes, hud, D3D12_RESOURCE_STATE_COMMON)) { s_published++; s_rbRebuilt++; if (ui) s_hud++; }
+    } else {
+        XrHostEye mono[2] = {eyes[0], eyes[0]};   // no depth this frame: the left image in both eyes, from the left eye
+        if (XrHostPublishStereo(q, comp, comp, D3D12_RESOURCE_STATE_COMMON, mono, hud, D3D12_RESOURCE_STATE_COMMON)) { s_published++; s_rbMono++; if (ui) s_hud++; }
+    }
+    static bool first = true;
+    if (first && rebuilt) { first = false; LOGI("rebuild: first rebuilt frame - batch of %u lists, composite %p (lists %d..%d)", n, comp, compStart, compEnd); }
+    return true;
+}
+static void RebuildReport() {
+    LOGI("rebuild: %llu frames, %llu published rebuilt, %llu mono (no depth), %llu without pose, %llu composite batches skipped, %llu with HUD layer (10 s)",
+         (unsigned long long)s_rbFrames.exchange(0), (unsigned long long)s_rbRebuilt.exchange(0), (unsigned long long)s_rbMono.exchange(0),
+         (unsigned long long)s_rbNoPose.exchange(0), (unsigned long long)s_rbNoComp.exchange(0), (unsigned long long)s_hud.exchange(0));
+    rebuild::Report();
+}
+
 static bool ExecInner(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists, PFN_ECL realEcl, int k,
                       std::vector<std::vector<Ev>>& evs, std::vector<int>& dlEye, std::vector<ID3D12Resource*>& dlOut, std::vector<uint32_t>& dlEv,
                       std::vector<int>& dlCam, std::vector<std::array<float, 6>>& dlCamPos, std::vector<std::vector<RtRec>>& rts, bool rtLog) {
@@ -870,6 +970,7 @@ static bool ExecInner(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l
             if (e.before == D3D12_RESOURCE_STATE_RENDER_TARGET) compEnd = (int)i;
         }
     if (compStart >= 0 && g_mainQueue.exchange(q) != q) LOGI("replay: composite rendered on queue %p", q);
+    if (g_mode.load() == 2) return RebuildBatch(q, n, lists, realEcl, evs, comp, compStart, compEnd);
     // Left view's DLSS output finished in this batch (and the right one not yet seen): save it right away, before the
     // frame graph reuses its memory for the right view (transient aliasing).
     if (g_mode.load() == 1 && g_stereoFrame.load() && g_dlssOut[0] && !g_leftSaved && compStart < 0) {
@@ -1403,6 +1504,7 @@ void ReplayOnPresent(ID3D12Resource* const* all, int count) {
         s_replays = 0; s_published = 0; s_noRange = 0; tLast = now;
         SlHookReport();
     }
+    if (now - tLast >= 10000 && g_mode.load() == 2) { RebuildReport(); SlHookReport(); tLast = now; }
     g_stereoStreak = g_didReplay ? g_stereoStreak + 1 : 0;
     if (g_mode.load() == 1 && g_stereoFrame.load() && !g_didReplay) {
         static DWORD tl = 0; DWORD now = GetTickCount();
@@ -1427,7 +1529,7 @@ void ReplayOnPresent(ID3D12Resource* const* all, int count) {
     g_frameEvs.clear();
     g_leftTaken.clear();
     g_state.clear();
-    g_track = g_mode.load() == 1 || g_traceArmed.load() > 0;
+    g_track = g_mode.load() != 0 || g_traceArmed.load() > 0;
 }
 
 void ReplaySetStereoFrame(bool on) { g_stereoFrame = on; }
@@ -1491,7 +1593,7 @@ void ReplayNoteDlssOutput(void* cmdList, void* output) {
 }
 void ReplaySetSwapEyes(bool on) { if (g_swapEyes.exchange(on) != on) LOGI("replay: swap eyes %d", (int)on); }
 void ReplaySetHudLayer(int on) { g_hudLayer = on; LOGI("replay: HUD layer %d", on); }
-void ReplaySetMode(int mode) { g_mode = mode; g_track = mode == 1 || g_traceArmed.load() > 0; LOGI("replay: mode %d", mode); }
+void ReplaySetMode(int mode) { g_mode = mode; g_track = mode != 0 || g_traceArmed.load() > 0; LOGI("replay: mode %d", mode); }
 void ReplayDlssDump() { g_dlssDumpReq = 1; }
 void ReplayDlssDumpLite() { g_dlssDumpReq = 2; }
 void ReplaySetVrs(bool on) { g_vrsOn = on; }

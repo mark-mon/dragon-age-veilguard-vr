@@ -20,6 +20,7 @@
 #include "vrs.h"
 #include "gameguards.h"
 #include "replay.h"
+#include "rebuild.h"
 #include "globals.h"
 #include "log.h"
 #include "../third_party/minhook/include/MinHook.h"
@@ -90,6 +91,34 @@ static std::atomic<int> g_nextTagEye{0};
 // view (learned from GPU execution order by replay.cpp: the first DLSS evaluate executed in a frame is the left view).
 static thread_local int t_grpEye = -1;
 static thread_local void* t_grpDepth = nullptr;
+// Stereo Rebuild (vr_mode = rebuild): the depth tag of each command list (and the newest one) with its state / extent,
+// and the frame's near / far planes, for the depth copy at the evaluate (rebuild.cpp).
+static std::atomic<bool> g_rebuild{false};
+struct DepthTag { ID3D12Resource* res = nullptr; uint32_t state = 0; uint32_t ext[4] = {}; };
+static std::mutex g_dtMu;
+static std::unordered_map<void*, DepthTag> g_depthTagByCmd;
+static DepthTag g_depthTagLast;
+static std::atomic<float> g_lastNear{0.06f}, g_lastFar{20000.f};
+static std::vector<std::pair<DWORD, ID3D12Resource*>> g_dtGrave;   // depth references we let go of (released 3 s later)
+static void DtRelease(ID3D12Resource* r) { if (r) g_dtGrave.push_back({GetTickCount(), r}); }   // under g_dtMu
+static void DtBury() {
+    DWORD now = GetTickCount();
+    for (size_t i = 0; i < g_dtGrave.size();)
+        if (now - g_dtGrave[i].first > 3000) { g_dtGrave[i].second->Release(); g_dtGrave[i] = g_dtGrave.back(); g_dtGrave.pop_back(); } else ++i;
+}
+static void NoteDepthTag(void* cmd, const SlResourceTag& t) {
+    if (!g_rebuild.load() || !t.resource || !t.resource->native) return;
+    DepthTag d; d.res = (ID3D12Resource*)t.resource->native; d.state = t.resource->state;
+    if (t.extent) { const uint32_t* e = (const uint32_t*)t.extent; d.ext[0] = e[1]; d.ext[1] = e[0]; d.ext[2] = e[2]; d.ext[3] = e[3]; }   // sl::Extent: top, left, width, height
+    std::lock_guard<std::mutex> l(g_dtMu);   // references held so a texture the engine frees cannot be copied from (alive while tagged)
+    DtBury();
+    if (g_depthTagByCmd.size() > 64) { for (auto& kv : g_depthTagByCmd) DtRelease(kv.second.res); g_depthTagByCmd.clear(); }
+    d.res->AddRef(); d.res->AddRef();
+    DepthTag& slot = g_depthTagByCmd[cmd];
+    DtRelease(slot.res); slot = d;
+    DtRelease(g_depthTagLast.res); g_depthTagLast = d;
+}
+void SlHookSetRebuild(bool on) { if (g_rebuild.exchange(on) != on) LOGI("sl: stereo rebuild depth capture %s", on ? "on" : "off"); }
 static thread_local bool t_grpSplitCounted = false;
 static std::atomic<uint64_t> s_grpSplit{0};
 // Tag routing (2026-11-04): "order" = every tag goes to the eye after the last evaluate (stage 14). "per_type" = each
@@ -144,6 +173,7 @@ static int __cdecl Hk_SetTag(const SlViewport& vp, const SlResourceTag* tags, ui
     for (uint32_t i = 0; i < n && tags; i++)
         if (tags[i].bufferType == 0 && tags[i].resource) {   // depth = first tag of a group
             t_grpDepth = tags[i].resource->native;
+            NoteDepthTag(cmd, tags[i]);
             // stage 16 routed groups by depth texture: on the user's PC the views' depth textures swap every frame (map
             // relearned ~800x / 10 s) -> both evaluates got the same eye, no stereo. Now: routing as before (per call),
             // the group eye only measures how often a group would be SPLIT between the viewports (diagnostic).
@@ -233,6 +263,7 @@ static int __cdecl Hk_SetConstants(const void* c, const void* frame, const SlVie
             g_tokKey = key; g_tokCount = 0;
         }
         nth = g_tokCount++;
+        if (nth == 0) { const float* nf = (const float*)((const char*)c + 32); if (nf[98] > 0 && nf[99] > nf[98]) { g_lastNear = nf[98]; g_lastFar = nf[99]; } }
         if (nth == 0) {   // the frame's left view: remember where its camera is (pairs the frame with the head pose used)
             const float* f = (const float*)((const char*)c + 32);
             TokCam& t = g_tokCam[g_tokCamNext]; g_tokCamNext = (g_tokCamNext + 1) % 16;
@@ -288,6 +319,11 @@ static int __cdecl Hk_Evaluate(uint32_t feature, const void* frame, const SlBase
             for (auto& t : g_tokCam) if (t.tok == key && (!best || t.seq > best->seq)) best = &t;
             if (best) ReplayNoteDlssCam(cmd, best->pos);
         }
+    }
+    if (feature == kFeatureDLSS && g_rebuild.load() && cmd && eye == 0) {   // Stereo Rebuild: this frame's depth, before DLSS runs
+        DepthTag d;
+        { std::lock_guard<std::mutex> l(g_dtMu); auto it = g_depthTagByCmd.find(cmd); d = it != g_depthTagByCmd.end() ? it->second : g_depthTagLast; }
+        if (d.res) rebuild::CaptureDepth((ID3D12GraphicsCommandList*)cmd, d.res, d.state, d.ext, g_lastNear.load(), g_lastFar.load());
     }
     if (feature == kFeatureDLSS) fovdlss::SetThreadEye(eye);   // the NGX evaluate inside runs on this thread
     if (g_seqLog.load() > 0) {

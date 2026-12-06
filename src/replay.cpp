@@ -23,6 +23,10 @@ static int Engine() {
     static const int e = [] {
         std::string v = G().cfg.GetStr("stereo_replay_engine", "classic");
         int r = (v == "v2" || v == "2") ? 2 : 1;
+        if (r == 2 && G().cfg.GetStr("vr_mode", "stereo") == "rebuild") {   // Stereo Rebuild lives in the classic engine
+            LOGW("replay: vr_mode = rebuild uses the classic engine (stereo_replay_engine = v2 ignored this session)");
+            r = 1;
+        }
         LOGI("replay: engine %s (stereo_replay_engine; restart the game to switch)", r == 2 ? "v2 (Indath rework)" : "classic");
         return r;
     }();
@@ -37,7 +41,12 @@ void ReplaySetStereoFrame(bool on) { if (Engine() == 2) replay_v2::ReplaySetSter
 bool ReplayDidStereo() { return Engine() == 2 ? replay_v2::ReplayDidStereo() : replay_classic::ReplayDidStereo(); }
 void ReplayNoteVramPressure() { if (Engine() == 2) replay_v2::ReplayNoteVramPressure(); else replay_classic::ReplayNoteVramPressure(); }
 void ReplayForceRecover() { if (Engine() == 2) replay_v2::ReplayForceRecover(); else replay_classic::ReplayForceRecover(); }
-void ReplaySetMode(int mode) { if (Engine() == 2) replay_v2::ReplaySetMode(mode); else replay_classic::ReplaySetMode(mode); }
+void ReplaySetMode(int mode) {
+    if (Engine() == 2) {
+        if (mode == 2) { LOGW("replay: Stereo Rebuild needs the classic engine - restart the game with vr_mode = rebuild (mono until then)"); mode = 0; }
+        replay_v2::ReplaySetMode(mode);
+    } else replay_classic::ReplaySetMode(mode);
+}
 void ReplayTraceArm(int frames) { if (Engine() == 2) replay_v2::ReplayTraceArm(frames); else replay_classic::ReplayTraceArm(frames); }
 void ReplayHudTraceArm() { if (Engine() == 2) replay_v2::ReplayHudTraceArm(); else replay_classic::ReplayHudTraceArm(); }
 void ReplaySetHudLayer(int on) { if (Engine() == 2) replay_v2::ReplaySetHudLayer(on); else replay_classic::ReplaySetHudLayer(on); }

@@ -7,7 +7,9 @@ bool FbViewInstall();        // hooks the Frostbite view builder / setupView (he
 void FbViewApplyConfig();    // (re)reads vr_mode, level_camera, world_scale, camera_forward/right/up, pose_latency_frames, debug_fake_head_yaw_deg
 void FbViewOnPresent();      // render thread, before Present: hands the frame's render pose to the XR side
 void FbViewDumpTrigger();
-int FbViewMode();            // 0 flat, 1 head, 2 stereo (current, F8 included)
+int FbViewMode();            // 0 flat, 1 head, 2 stereo or rebuild (current, F8 included)
+bool FbViewRebuild();        // vr_mode = rebuild is active (one view, the right eye rebuilt - rebuild.cpp)
+float FbViewWorldScale();    // game metres per real metre
 struct XrHostEye;
 bool FbViewStereoPoses(XrHostEye eyes[2]);
 unsigned long long FbViewNewestSerial();
