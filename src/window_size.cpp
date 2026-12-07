@@ -85,6 +85,7 @@ static LRESULT CALLBACK SubProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(g_orig, h, m, wp, lp);
 }
 
+static std::atomic<unsigned long long> g_applyTick{0};   // last config change: a live change waits 1.5 s (menu slider steps)
 void WindowSizeApplyConfig() {
     std::string m = G().cfg.GetStr("render_resolution", "auto");
     g_hold = G().cfg.GetBool("render_resolution_hold", true);
@@ -94,6 +95,7 @@ void WindowSizeApplyConfig() {
     if (m == "auto") w = -1;   // resolved once the headset is known
     if (m == "auto16x9") w = -2;
     g_tw = w; g_th = h;
+    g_applyTick = GetTickCount64();
     g_dirty = true;
     LOGI("render resolution config: %s, scale %.2f, hold %d", m.c_str(), G().cfg.GetFloat("render_scale", 1.0f), (int)g_hold.load());
 }
@@ -105,6 +107,7 @@ void WindowSizeOnPresent(IDXGISwapChain* sc, bool vrActive) {
     if (!g_dirty.load() && g_state.load() != 0) return;
     if (g_tw.load() == 0) { g_dirty = false; return; }
     if (g_presents < 600) return;   // let the game come up first
+    if (g_state.load() != 0 && GetTickCount64() - g_applyTick.load() < 1500) return;   // live change: let the value settle
     if (g_tw.load() < 0) {   // auto (-1: the headset's own eye size, -2: 16:9 at the headset's eye height)
         uint32_t rw, rh;
         if (!XrHostRecommendedEyeSize(rw, rh)) return;
@@ -150,7 +153,10 @@ void WindowSizeOnPresent(IDXGISwapChain* sc, bool vrActive) {
     g_dirty = false;
     if (cw == g_tw.load() && ch == g_th.load()) { g_state = 2; return; }
     static bool resizedOnce = false;
-    if (resizedOnce && !G().cfg.GetBool("render_resolution_live", false)) {   // test 051: a second resize in game left the left eye black - only once per launch
+    // Live changes (2026-12-07, test 187): three in-game resizes in a row kept both eyes in native stereo and in Stereo
+    // Rebuild (the second-resize black left eye of test 051 / 057 is gone since the per-size caches reset - Fix 3).
+    // render_resolution_live = 0 brings back "once per launch".
+    if (resizedOnce && !G().cfg.GetBool("render_resolution_live", true)) {
         LOGW("render resolution: %dx%d takes effect after restarting the game (changing it in game breaks the left eye)", g_tw.load(), g_th.load());
         g_tw = cw; g_th = ch; g_state = 2;
         return;

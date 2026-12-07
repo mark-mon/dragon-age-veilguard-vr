@@ -19,6 +19,7 @@
 #include "log.h"
 #include "xr_host.h"
 #include "fbview.h"
+#include "window_size.h"
 #include "replay.h"
 #include "slhook.h"
 #include "limiter.h"
@@ -76,6 +77,10 @@ void ApplyAll() {
     XrHostApplyConfig();
     FbViewApplyConfig();
     LimiterApplyConfig();
+    // render size: only when one of its keys changed (re-applying resets the resize wait)
+    static std::string lastRes;
+    std::string res = G().cfg.GetStr("render_resolution", "auto") + "|" + G().cfg.GetStr("render_scale", "1.0") + "|" + G().cfg.GetStr("render_max_height", "4300");
+    if (res != lastRes) { if (!lastRes.empty()) WindowSizeApplyConfig(); lastRes = res; }
 }
 void ApplyPlacement() { g_place.anchor = M.menuAnchor == "head" ? 1 : 0; }
 
@@ -198,14 +203,11 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     bool known = false; for (auto& r : rr) if (r == M.renderRes) known = true;
     if (!known) rr.push_back(M.renderRes);
     auto& res = o.AddChoice("Display", "render_resolution", "Render resolution (per eye)", &M.renderRes, rr,
-                            "auto: the headset's own eye resolution x render scale. auto16x9: 16:9 at the eye height.\nApplied at the next game start.");
-    res.needsRestart = true;
+                            "auto: the headset's own eye resolution x render scale. auto16x9: 16:9 at the eye height.\nApplied live (the game window is resized).", apply);
     auto& scl = o.AddFloat("Display", "render_scale", "Render scale (auto)", &M.renderScale, 0.4f, 1.5f, 0.05f, 2,
-                           "Multiplies the headset's recommended eye height. Applied at the next game start.");
-    scl.needsRestart = true;
+                           "Multiplies the headset's recommended eye height. Applied live, about a second after you stop changing it.", apply);
     auto& mh = o.AddInt("Display", "render_max_height", "Max eye height (px)", &M.maxHeight, 0, 5104, 8,
-                        "Caps the height of auto / auto16x9 (0 = no cap). Keep it at or below 4300: above that the left eye\ncan break, and every extra pixel costs GPU time (22 MP/eye drops heavy scenes to ~10 fps).\nApplied at the next game start.");
-    mh.needsRestart = true;
+                        "Caps the height of auto / auto16x9 (0 = no cap). Keep it at or below 4300: above that the left eye\ncan break, and every extra pixel costs GPU time (22 MP/eye drops heavy scenes to ~10 fps).\nApplied live.", apply);
     auto& pc = o.AddChoice("Display", "xr_pacing", "Frame pacing", &M.pacing, {"game", "headset"},
                            "game: submit only new game frames (SteamVR sees the real fps; reprojection / motion smoothing).\nheadset: re-send the last frame every headset frame.", apply);
     pc.choiceLabels = {"Game (real fps)", "Headset (always 90)"};
