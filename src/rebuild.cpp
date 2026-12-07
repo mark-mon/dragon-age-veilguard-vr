@@ -47,10 +47,13 @@ cbuffer C : register(b0) {
     float4 sTan, dTan;       // view tangents left, right, up, down: drawn eye, rebuilt eye
     float4 dp;               // x near, y far, z 1 = reversed depth, w depth agreement tolerance (0.07 = 7 %)
     float4 ext;              // the depth's extent in its texture: x left, y top, z width, w height (texels)
-    float4 opt;              // x gap search radius (map texels), y debug view (1 = tint by source), z unused, w unused
+    float4 opt;              // x gap search radius (map texels), y debug view (1 = tint by source), z 1 = held image valid, w unused
+    float4 hR, hU, hB, hP;   // Alternate: the rebuilt eye's own last drawn frame (held image) - its camera in the drawn eye's space
+    float4 hTan;             // its tangents
 };
 Texture2D<float4> srcColor : register(t0);   // drawn eye, output size (display encoded)
 Texture2D<float>  srcDepth : register(t1);   // drawn eye's depth (raw)
+Texture2D<float4> heldColor : register(t2);  // Alternate: the rebuilt eye's own last drawn frame (output size)
 RWTexture2D<uint>   map : register(u0);      // rebuilt eye's depth map (extent size), key = asuint(1 / view depth)
 RWTexture2D<float4> outColor : register(u1); // rebuilt eye, output size
 SamplerState lin : register(s0);
@@ -144,7 +147,18 @@ float TryDrawn(uint key, float3 ray, out float4 color) {
                 if (m != 0 && (bk == 0 || m < bk)) { bk = m; bq = q; }
             }
         }
-        if (bk != 0) {
+        if (opt.z > 0.5) {
+            // Alternate: this eye's own last drawn frame saw behind the occluder - the gap's background (the farthest surface
+            // found around it, or far away) looked up in the held image
+            float zb = bk != 0 ? 1.0 / asfloat(bk) : dp.y * 0.5;
+            float3 v = DestToSrc(ray * zb) - hP.xyz;
+            float3 e = float3(dot(v, hR.xyz), dot(v, hU.xyz), dot(v, hB.xyz));
+            if (e.z < -1e-4) {
+                float2 h = ToUv(e, hTan);
+                if (all(h >= 0) && all(h <= 1)) { col = heldColor.SampleLevel(lin, h, 0); src = 4; }
+            }
+        }
+        if (src == 0 && bk != 0) {
             float3 w = DestToSrc(Ray((bq + 0.5) / float2(size), dTan) / asfloat(bk));
             if (w.z < -1e-4) { col = srcColor.SampleLevel(lin, saturate(ToUv(w, sTan)), 0); src = 2; }
         }
@@ -154,7 +168,7 @@ float TryDrawn(uint key, float3 ray, out float4 color) {
             src = 3;
         }
     }
-    if (opt.y >= 0.5 && src > 1) col.rgb = col.rgb * 0.4 + (src == 2 ? float3(0, 0, 0.6) : float3(0.6, 0, 0.6));
+    if (opt.y >= 0.5 && src > 1) col.rgb = col.rgb * 0.4 + (src == 2 ? float3(0, 0, 0.6) : src == 4 ? float3(0, 0.5, 0) : float3(0.6, 0, 0.6));
     outColor[id.xy] = float4(col.rgb, 1);
 }
 )";
@@ -165,6 +179,8 @@ struct Consts {
     float dp[4];
     float ext[4];
     float opt[4];
+    float hR[4], hU[4], hB[4], hP[4];
+    float hTan[4];
 };
 static_assert(sizeof(Consts) <= 256, "constants");
 
@@ -175,7 +191,7 @@ ID3D12RootSignature* g_rs = nullptr;
 ID3D12PipelineState *g_clear = nullptr, *g_splat = nullptr, *g_resolve = nullptr;
 ID3D12DescriptorHeap* g_heap = nullptr;
 UINT g_inc = 0;
-constexpr UINT kPerSet = 4, kSets = 8;
+constexpr UINT kPerSet = 5, kSets = 8;
 UINT g_set = 0;
 ID3D12Resource* g_cb = nullptr;
 uint8_t* g_cbMapped = nullptr;
@@ -201,6 +217,7 @@ uint64_t g_usedSubmitted = 0; int g_reuse = 0;   // capture the last rebuild use
 ID3D12Resource* g_map = nullptr; UINT g_mapW = 0, g_mapH = 0;
 std::vector<std::pair<ULONGLONG, ID3D12Resource*>> g_grave;   // replaced textures, released 5 s later (frames in flight)
 
+std::atomic<uint64_t> s_held{0}; bool s_heldLogged = false;
 std::atomic<uint64_t> s_caps{0}, s_capsWin{0}, s_rebuilds{0}, s_noDepth{0}, s_stale{0}, s_capFail{0};
 std::atomic<int> c_search{96}, c_debug{0};
 std::atomic<float> c_tol{0.07f};
@@ -249,8 +266,8 @@ bool Init(ID3D12Device* dev) {
     auto compile = m ? reinterpret_cast<Compile_t>(GetProcAddress(m, "D3DCompile")) : nullptr;
     if (!compile) { LOGE("rebuild: d3dcompiler_47.dll not found"); return false; }
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
-    ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
-    ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2};
+    ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
+    ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 3};
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -415,7 +432,7 @@ bool HaveDepth() {
     return g_submitted != 0 && g_capSeq - g_submitted < kCaps;
 }
 
-bool Record(ID3D12GraphicsCommandList* l, ID3D12Resource* drawn, ID3D12Resource* out, const XrHostEye eyes[2], float worldScale) {
+bool Record(ID3D12GraphicsCommandList* l, ID3D12Resource* drawn, ID3D12Resource* held, ID3D12Resource* out, const Cams& cams) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_rs || !l || !drawn || !out) return false;
     if (!g_submitted) { s_noDepth++; return false; }
@@ -428,17 +445,25 @@ bool Record(ID3D12GraphicsCommandList* l, ID3D12Resource* drawn, ID3D12Resource*
     const D3D12_RESOURCE_DESC od = out->GetDesc();
     // constants: the rebuilt eye in the drawn eye's camera space
     Consts k{};
-    const XrQuaternionf qi = QInv(eyes[0].pose.orientation);
-    auto rel = [&](V3 v) { return QRot(qi, QRot(eyes[1].pose.orientation, v)); };
-    Put(k.dR, rel({1, 0, 0}));
-    Put(k.dU, rel({0, 1, 0}));
-    Put(k.dB, rel({0, 0, 1}));
-    V3 d{eyes[1].pose.position.x - eyes[0].pose.position.x, eyes[1].pose.position.y - eyes[0].pose.position.y,
-         eyes[1].pose.position.z - eyes[0].pose.position.z};
-    V3 p = QRot(qi, d);
-    Put(k.dP, {p.x * worldScale, p.y * worldScale, p.z * worldScale});
-    PutTan(k.sTan, eyes[0].fov);
-    PutTan(k.dTan, eyes[1].fov);
+    // world cameras (rows right, up, back, position) -> the drawn eye's camera space (double: world positions can be large)
+    auto inDrawn = [&](const float* x, float* R, float* U, float* B, float* P) {
+        const float* d = cams.drawn;
+        auto axis = [&](const float* a, float* o) {
+            for (int i = 0; i < 3; i++) o[i] = (float)((double)a[0] * d[i * 3] + (double)a[1] * d[i * 3 + 1] + (double)a[2] * d[i * 3 + 2]);
+            o[3] = 0;
+        };
+        axis(x + 0, R); axis(x + 3, U); axis(x + 6, B);
+        const double v[3] = {(double)x[9] - d[9], (double)x[10] - d[10], (double)x[11] - d[11]};
+        for (int i = 0; i < 3; i++) P[i] = (float)(v[0] * d[i * 3] + v[1] * d[i * 3 + 1] + v[2] * d[i * 3 + 2]);
+        P[3] = 0;
+    };
+    inDrawn(cams.other, k.dR, k.dU, k.dB, k.dP);
+    PutTan(k.sTan, cams.drawnFov);
+    PutTan(k.dTan, cams.otherFov);
+    const bool useHeld = held && cams.heldValid;
+    if (useHeld) { inDrawn(cams.held, k.hR, k.hU, k.hB, k.hP); PutTan(k.hTan, cams.heldFov); }
+    k.opt[2] = useHeld ? 1.f : 0.f;
+    if (useHeld) s_held++;
     k.dp[0] = c.nearZ; k.dp[1] = c.farZ; k.dp[2] = 1.f; k.dp[3] = c_tol.load();
     for (int i = 0; i < 4; i++) k.ext[i] = (float)c.ext[i];
     k.opt[0] = (float)c_search.load();
@@ -460,6 +485,10 @@ bool Record(ID3D12GraphicsCommandList* l, ID3D12Resource* drawn, ID3D12Resource*
     cpu.ptr += g_inc;
     sd.Format = DepthSrv(c.desc.Format);
     g_dev->CreateShaderResourceView(c.tex, &sd, cpu);
+    cpu.ptr += g_inc;
+    ID3D12Resource* h = useHeld ? held : drawn;   // (unused when not valid)
+    sd.Format = Typed(h->GetDesc().Format);
+    g_dev->CreateShaderResourceView(h, &sd, cpu);
     cpu.ptr += g_inc;
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
     ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -490,15 +519,16 @@ bool Record(ID3D12GraphicsCommandList* l, ID3D12Resource* drawn, ID3D12Resource*
     Tr(l, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     const uint64_t n = ++s_rebuilds;
     if (n == 1)
-        LOGI("rebuild: first rebuilt eye (%llux%u from depth %ux%u; eye offset %.4f %.4f %.4f m x scale %.2f, near %.3f far %.1f, "
+        LOGI("rebuild: first rebuilt eye (%llux%u from depth %ux%u; other eye at %.4f %.4f %.4f in the drawn eye's space, near %.3f far %.1f, "
              "tan drawn %.3f %.3f %.3f %.3f rebuilt %.3f %.3f %.3f %.3f)", (unsigned long long)od.Width, od.Height, c.ext[2], c.ext[3],
-             p.x, p.y, p.z, worldScale, c.nearZ, c.farZ, k.sTan[0], k.sTan[1], k.sTan[2], k.sTan[3], k.dTan[0], k.dTan[1], k.dTan[2], k.dTan[3]);
+             k.dP[0], k.dP[1], k.dP[2], c.nearZ, c.farZ, k.sTan[0], k.sTan[1], k.sTan[2], k.sTan[3], k.dTan[0], k.dTan[1], k.dTan[2], k.dTan[3]);
+    if (useHeld && !s_heldLogged) { s_heldLogged = true; LOGI("rebuild: alternate - first held-image infill (held camera at %.4f %.4f %.4f)", k.hP[0], k.hP[1], k.hP[2]); }
     return true;
 }
 
 void Report() {
-    LOGI("rebuild: %llu rebuilt eyes, %llu depth captures, %llu without depth, %llu stale, %llu capture failures (10 s)",
-         (unsigned long long)s_rebuilds.exchange(0), (unsigned long long)s_capsWin.exchange(0),
+    LOGI("rebuild: %llu rebuilt eyes (%llu with held-image infill), %llu depth captures, %llu without depth, %llu stale, %llu capture failures (10 s)",
+         (unsigned long long)s_rebuilds.exchange(0), (unsigned long long)s_held.exchange(0), (unsigned long long)s_capsWin.exchange(0),
          (unsigned long long)s_noDepth.exchange(0), (unsigned long long)s_stale.exchange(0), (unsigned long long)s_capFail.exchange(0));
 }
 

@@ -35,6 +35,7 @@
 #include "vrs.h"
 #include "slhook.h"
 #include "rebuild.h"
+#include "fbview_rebuild.h"
 #include "globals.h"
 #include "log.h"
 #include "../third_party/minhook/include/MinHook.h"
@@ -797,7 +798,27 @@ bool ReplayOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* li
 // rebuilt from it and the frame's depth (rebuild.cpp). Without a depth capture (no DLSS) the left image goes to both
 // eyes from the left eye's pose (mono) instead of nothing.
 static ID3D12Resource* g_rbOut = nullptr; static D3D12_RESOURCE_DESC g_rbOutDesc{};
-static std::atomic<uint64_t> s_rbFrames{0}, s_rbRebuilt{0}, s_rbMono{0}, s_rbNoPose{0}, s_rbNoComp{0};
+static std::atomic<uint64_t> s_rbFrames{0}, s_rbRebuilt{0}, s_rbMono{0}, s_rbNoPose{0}, s_rbNoComp{0}, s_rbDrawn[2];
+// each eye's last drawn image (Alternate: the infill for the frame it is rebuilt) + its world camera / frustum
+static ID3D12Resource* g_held[2] = {}; static D3D12_RESOURCE_DESC g_heldDesc{};
+static uint64_t g_heldFrame[2] = {}, g_rbFrameNo = 0; static float g_heldXf[2][12] = {}; static XrFovf g_heldFov[2] = {};
+static bool EnsureHeld(ID3D12Resource* like) {
+    D3D12_RESOURCE_DESC d = Desc(like);
+    if (g_held[0] && g_heldDesc.Width == d.Width && g_heldDesc.Height == d.Height && g_heldDesc.Format == d.Format) return true;
+    for (auto& h : g_held) if (h) { g_grave.push_back({g_frameNo, h}); h = nullptr; }
+    g_heldFrame[0] = g_heldFrame[1] = 0;
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = d; rd.Flags = D3D12_RESOURCE_FLAG_NONE; rd.MipLevels = 1; rd.Alignment = 0; rd.DepthOrArraySize = 1;
+    for (auto& h : g_held)
+        if (FAILED(R.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&h))) {
+            LOGE("rebuild: eye image %llux%u fmt %d failed", (unsigned long long)d.Width, d.Height, (int)d.Format);
+            for (auto& x : g_held) if (x) { x->Release(); x = nullptr; }
+            return false;
+        }
+    g_held[0]->SetName(L"davgvr rebuild left image"); g_held[1]->SetName(L"davgvr rebuild right image");
+    g_heldDesc = d;
+    return true;
+}
 static bool EnsureRebuildOut(ID3D12Resource* like) {
     D3D12_RESOURCE_DESC d = Desc(like);
     if (g_rbOut && g_rbOutDesc.Width == d.Width && g_rbOutDesc.Height == d.Height && g_rbOutDesc.Format == d.Format) return true;
@@ -852,30 +873,54 @@ static bool RebuildBatch(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
         if (!warned) { warned = true; LOGW("rebuild: composite target ends in state %X, not COMMON - not published", compState); }
         return true;
     }
-    XrHostEye eyes[2];
-    const bool pose = g_frameCamValid ? (FbViewNoteStamp(g_frameStamp), FbViewStereoPosesForCam(g_frameCam, eyes))
-                                      : g_pairStamp.load() ? FbViewStereoPosesForSerial(g_frameStamp, eyes) : FbViewStereoPoses(eyes);
-    if (!pose) { s_rbNoPose++; return true; }
-    if (!EnsureRes(q, comp) || !EnsureRebuildOut(comp)) return true;
+    // the frame's cameras: which eye the game drew (Alternate: left / right by frame), both eyes' poses and world cameras
+    FbRebuildFrame rf{};
+    bool pose = g_frameCamValid && (FbViewNoteStamp(g_frameStamp), FbViewRebuildFrameForCam(g_frameCam, rf));
+    if (!pose) {   // no DLSS camera this frame (no DLSS) or no match: mono from the newest pose, never nothing
+        XrHostEye e[2];
+        if (!FbViewStereoPoses(e)) { s_rbNoPose++; return true; }
+        XrHostEye mono[2] = {e[0], e[0]};
+        ID3D12Resource* hud0 = ui && g_hudLayer.load() != 3 ? R.hud : nullptr;
+        if (XrHostPublishStereo(q, comp, comp, D3D12_RESOURCE_STATE_COMMON, mono, hud0, D3D12_RESOURCE_STATE_COMMON)) { s_published++; s_rbMono++; if (ui) s_hud++; }
+        g_didReplay = true;
+        return true;
+    }
+    const int d = rf.drawn & 1, o = d ^ 1;
+    if (!EnsureRes(q, nullptr) || !EnsureRebuildOut(comp)) return true;
+    if (!EnsureHeld(comp)) return true;
+    // the eye not drawn: its own last drawn frame (Alternate) when recent (it was drawn the frame before)
+    const bool heldOk = g_heldFrame[o] && g_rbFrameNo - g_heldFrame[o] <= 2;
+    rebuild::Cams cams{};
+    memcpy(cams.drawn, rf.xf[d], sizeof(cams.drawn));
+    memcpy(cams.other, rf.xf[o], sizeof(cams.other));
+    memcpy(cams.held, g_heldXf[o], sizeof(cams.held));
+    cams.drawnFov = rf.eyes[d].fov; cams.otherFov = rf.eyes[o].fov; cams.heldFov = g_heldFov[o];
+    cams.heldValid = heldOk;
     bool rebuilt = false;
     const uint32_t kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     bool ok = RunOwnList(q, [&](ID3D12GraphicsCommandList* l) {
         Barrier(l, comp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(l, R.right, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        l->CopyResource(R.right, comp);
-        Barrier(l, R.right, D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+        Barrier(l, g_held[d], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyResource(g_held[d], comp);
+        Barrier(l, g_held[d], D3D12_RESOURCE_STATE_COPY_DEST, kRead);
         Barrier(l, comp, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-        rebuilt = rebuild::Record(l, R.right, g_rbOut, eyes, FbViewWorldScale());
-        Barrier(l, R.right, kRead, D3D12_RESOURCE_STATE_COMMON);
+        if (heldOk) Barrier(l, g_held[o], D3D12_RESOURCE_STATE_COMMON, kRead);
+        rebuilt = rebuild::Record(l, g_held[d], heldOk ? g_held[o] : nullptr, g_rbOut, cams);
+        if (heldOk) Barrier(l, g_held[o], kRead, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(l, g_held[d], kRead, D3D12_RESOURCE_STATE_COMMON);
     });
     if (!ok) return true;
+    g_rbFrameNo++;
+    g_heldFrame[d] = g_rbFrameNo; memcpy(g_heldXf[d], rf.xf[d], sizeof(g_heldXf[d])); g_heldFov[d] = rf.eyes[d].fov;
+    s_rbDrawn[d]++;
     g_didReplay = true;   // a stereo frame (HUD layer streak, menu status)
     ID3D12Resource* hud = ui && g_hudLayer.load() != 3 ? R.hud : nullptr;
     if (rebuilt) {
+        ID3D12Resource* eyeImg[2]; eyeImg[d] = comp; eyeImg[o] = g_rbOut;
         const bool sw = g_swapEyes.load();
-        if (XrHostPublishStereo(q, sw ? g_rbOut : comp, sw ? comp : g_rbOut, D3D12_RESOURCE_STATE_COMMON, eyes, hud, D3D12_RESOURCE_STATE_COMMON)) { s_published++; s_rbRebuilt++; if (ui) s_hud++; }
+        if (XrHostPublishStereo(q, eyeImg[sw ? 1 : 0], eyeImg[sw ? 0 : 1], D3D12_RESOURCE_STATE_COMMON, rf.eyes, hud, D3D12_RESOURCE_STATE_COMMON)) { s_published++; s_rbRebuilt++; if (ui) s_hud++; }
     } else {
-        XrHostEye mono[2] = {eyes[0], eyes[0]};   // no depth this frame: the left image in both eyes, from the left eye
+        XrHostEye mono[2] = {rf.eyes[d], rf.eyes[d]};   // no depth this frame: the drawn image in both eyes, from the drawn eye
         if (XrHostPublishStereo(q, comp, comp, D3D12_RESOURCE_STATE_COMMON, mono, hud, D3D12_RESOURCE_STATE_COMMON)) { s_published++; s_rbMono++; if (ui) s_hud++; }
     }
     static bool first = true;
@@ -883,8 +928,8 @@ static bool RebuildBatch(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
     return true;
 }
 static void RebuildReport() {
-    LOGI("rebuild: %llu frames, %llu published rebuilt, %llu mono (no depth), %llu without pose, %llu composite batches skipped, %llu with HUD layer (10 s)",
-         (unsigned long long)s_rbFrames.exchange(0), (unsigned long long)s_rbRebuilt.exchange(0), (unsigned long long)s_rbMono.exchange(0),
+    LOGI("rebuild: %llu frames (drawn left %llu / right %llu), %llu published rebuilt, %llu mono (no depth), %llu without pose, %llu composite batches skipped, %llu with HUD layer (10 s)",
+         (unsigned long long)s_rbFrames.exchange(0), (unsigned long long)s_rbDrawn[0].exchange(0), (unsigned long long)s_rbDrawn[1].exchange(0), (unsigned long long)s_rbRebuilt.exchange(0), (unsigned long long)s_rbMono.exchange(0),
          (unsigned long long)s_rbNoPose.exchange(0), (unsigned long long)s_rbNoComp.exchange(0), (unsigned long long)s_hud.exchange(0));
     rebuild::Report();
 }

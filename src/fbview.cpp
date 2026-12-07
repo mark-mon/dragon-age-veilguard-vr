@@ -25,6 +25,7 @@
 #include "vrs.h"
 #include "slhook.h"
 #include "rebuild.h"
+#include "fbview_rebuild.h"
 #include "globals.h"
 #include "log.h"
 #include "crash.h"
@@ -60,7 +61,9 @@ static PFN_SetupView  o_Setup;
 
 // ---------------------------------------------------------------- config
 enum class Mode { Flat = 0, Head = 1, Stereo = 2, Rebuild = 3 };   // Rebuild: one view (left eye), right eye rebuilt from depth (rebuild.cpp)
-static std::atomic<int> c_stereoKind{2};   // the per-eye mode F8 returns to (Stereo or Rebuild, from vr_mode)
+static std::atomic<int> c_stereoKind{2};
+static std::atomic<bool> c_rebuildAlt{false};   // rebuild_alternate: draw left / right on alternate frames (else left every frame)
+static std::atomic<uint64_t> g_rbDrawCount{0};   // the per-eye mode F8 returns to (Stereo or Rebuild, from vr_mode)
 static std::atomic<int> c_mode{(int)Mode::Flat};
 static std::atomic<bool> c_level{true};
 static float c_worldScale = 1.0f;        // game metres per real metre
@@ -135,7 +138,8 @@ static Xf ShiftBase(const Xf& b) {
 }
 
 // ---------------------------------------------------------------- per-frame pose ring
-struct FramePose { uint64_t serial = 0; XrHostEye eyes[2]{}; bool valid = false; bool sbs = false; bool hasCam = false; float cam[3] = {}; float rot[9] = {}; Xf base{}; Xf now{}; };
+struct FramePose { uint64_t serial = 0; XrHostEye eyes[2]{}; bool valid = false; bool sbs = false; bool hasCam = false; float cam[3] = {}; float rot[9] = {}; Xf base{}; Xf now{};
+                   int drawn = 0; Xf eyeXf[2]{}; };   // Stereo Rebuild: the eye the game drew, both eyes' world cameras
 static const int kRing = 64;   // several buildViews calls per rendered frame (shadow / reflection views)
 static FramePose g_ring[kRing];
 static std::mutex g_ringMu;
@@ -233,8 +237,9 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             Xf game = ReadXf(xf);
             Xf base = ShiftBase(c_level ? Level(game) : game);
             bool stereo = mode == Mode::Stereo;
-            const bool rebuild = mode == Mode::Rebuild;   // left eye only, its own frustum; the right eye is rebuilt
-            Xf now = ApplyPose(base, (stereo || rebuild) ? eyes[0].pose : head, c_worldScale);
+            const bool rebuild = mode == Mode::Rebuild;   // one eye drawn (left, or left / right alternating), its own frustum; the other rebuilt
+            const int drawn = rebuild && c_rebuildAlt.load() ? (int)(g_rbDrawCount.fetch_add(1) & 1) : 0;
+            Xf now = ApplyPose(base, (stereo || rebuild) ? eyes[drawn].pose : head, c_worldScale);
             WriteXf(xf, now);
             if (stereo) {
                 // Right eye: same camera parameters, right eye pose; appended as a second view after the build.
@@ -284,9 +289,9 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
                 tl = (std::max)(tl, std::tan(-eyes[i].fov.angleLeft)); tr = (std::max)(tr, std::tan(eyes[i].fov.angleRight));
             }
             float ty = (std::max)(tu, td), tx = (std::max)(tl, tr);
-            if (stereo || rebuild) {   // left eye: its own symmetric frustum
-                ty = (std::max)(std::tan(eyes[0].fov.angleUp), std::tan(-eyes[0].fov.angleDown));
-                tx = (std::max)(std::tan(-eyes[0].fov.angleLeft), std::tan(eyes[0].fov.angleRight));
+            if (stereo || rebuild) {   // the drawn eye (left; rebuild alternate: this frame's eye): its own symmetric frustum
+                ty = (std::max)(std::tan(eyes[drawn].fov.angleUp), std::tan(-eyes[drawn].fov.angleDown));
+                tx = (std::max)(std::tan(-eyes[drawn].fov.angleLeft), std::tan(eyes[drawn].fov.angleRight));
             }
             float fovY = 2.0f * std::atan(ty), aspect = tx / ty;
             g_lastReqAspect = aspect;
@@ -301,12 +306,17 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             XrFovf f{-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty)};
             for (int i = 0; i < 2; i++) { fp.eyes[i].pose = head; fp.eyes[i].fov = f; }
             if (stereo) { fp.eyes[0].pose = eyes[0].pose; fp.eyes[1].pose = t_right.pose; fp.eyes[1].fov = t_right.fov; fp.sbs = t_sbsOk; }
-            if (rebuild) {   // the rebuilt right eye: its pose and its own symmetric frustum (as native stereo renders it)
-                fp.eyes[0].pose = eyes[0].pose;
-                float tyR = (std::max)(std::tan(eyes[1].fov.angleUp), std::tan(-eyes[1].fov.angleDown));
-                float txR = (std::max)(std::tan(-eyes[1].fov.angleLeft), std::tan(eyes[1].fov.angleRight));
-                fp.eyes[1].pose = eyes[1].pose;
-                fp.eyes[1].fov = {-std::atan(txR), std::atan(txR), std::atan(tyR), -std::atan(tyR)};
+            if (rebuild) {   // both eyes: own pose and own symmetric frustum (as native stereo renders them); the drawn one + world cameras
+                for (int i = 0; i < 2; i++) {
+                    float tyE = (std::max)(std::tan(eyes[i].fov.angleUp), std::tan(-eyes[i].fov.angleDown));
+                    float txE = (std::max)(std::tan(-eyes[i].fov.angleLeft), std::tan(eyes[i].fov.angleRight));
+                    fp.eyes[i].pose = eyes[i].pose;
+                    fp.eyes[i].fov = {-std::atan(txE), std::atan(txE), std::atan(tyE), -std::atan(tyE)};
+                    fp.eyeXf[i] = ApplyPose(base, eyes[i].pose, c_worldScale);
+                }
+                fp.eyes[drawn].fov = f;   // exactly what was submitted (viewport aspect)
+                fp.eyeXf[drawn] = now;
+                fp.drawn = drawn;
             }
             { std::lock_guard<std::mutex> l(g_ringMu); g_ring[t_serial % kRing] = fp; }
             g_newestMain = t_serial;
@@ -596,6 +606,33 @@ bool FbViewHudPoseBase(float distance, float height, float right, float outPos[3
 
 static uint64_t g_stampForCam = 0;
 void FbViewNoteStamp(unsigned long long stamp) { g_stampForCam = stamp; }
+bool FbViewRebuildFrameForCam(const float cam[6], FbRebuildFrame& out) {
+    // as FbViewStereoPosesForCam (position + orientation match), but no fallback: the drawn eye must be the right one
+    FramePose best; float bestD = 1e30f; bool found = false;
+    {
+        std::lock_guard<std::mutex> l(g_ringMu);
+        for (auto& fp : g_ring) {
+            if (!fp.valid || !fp.hasCam) continue;
+            float dx = fp.cam[0] - cam[0], dy = fp.cam[1] - cam[1], dz = fp.cam[2] - cam[2];
+            float dp = dx * dx + dy * dy + dz * dz, bestDot = 0;
+            for (int r = 0; r < 3; r++) { float d = std::fabs(fp.rot[r * 3] * cam[3] + fp.rot[r * 3 + 1] * cam[4] + fp.rot[r * 3 + 2] * cam[5]); if (d > bestDot) bestDot = d; }
+            float d = dp + (1.0f - bestDot) * 1000.0f;
+            if (d < bestD) { bestD = d; best = fp; found = true; }
+        }
+    }
+    if (!found) return false;
+    float dx = best.cam[0] - cam[0], dy = best.cam[1] - cam[1], dz = best.cam[2] - cam[2];
+    float tol = 0.01f + 2e-5f * (std::fabs(cam[0]) + std::fabs(cam[1]) + std::fabs(cam[2]));
+    if (dx * dx + dy * dy + dz * dz > tol * tol) return false;
+    out.drawn = best.drawn;
+    for (int i = 0; i < 2; i++) {
+        out.eyes[i] = best.eyes[i];
+        const Xf& x = best.eyeXf[i];
+        const float v[12] = {x.r.x, x.r.y, x.r.z, x.u.x, x.u.y, x.u.z, x.b.x, x.b.y, x.b.z, x.p.x, x.p.y, x.p.z};
+        memcpy(out.xf[i], v, sizeof(v));
+    }
+    return true;
+}
 bool FbViewStereoPosesForCam(const float cam[6], XrHostEye eyes[2]) {
     if (!c_pairCam.load()) return FbViewStereoPoses(eyes);
     // cam = left camera position + forward (Streamline). Match position AND orientation: with the head turning in place the
@@ -646,6 +683,7 @@ void FbViewApplyConfig() {
     std::string m = G().cfg.GetStr("vr_mode", "stereo");
     c_mode = m == "flat" ? (int)Mode::Flat : m == "stereo" ? (int)Mode::Stereo : m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Head;
     c_stereoKind = m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Stereo;
+    c_rebuildAlt = G().cfg.GetBool("rebuild_alternate", false);
     rebuild::ApplyConfig();
     c_level = G().cfg.GetBool("level_camera", true);
     c_worldScale = G().cfg.GetFloat("world_scale", 1.0f);

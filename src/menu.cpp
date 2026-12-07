@@ -62,7 +62,8 @@ struct MenuCfg {
     bool swapEyes = false;
     bool monoLeft = false;
     int divider = 0;
-    bool rebuildDebug = false;   // rebuild_debug_view: tint the pixels the drawn eye could not see
+    bool rebuildDebug = false;
+    bool rebuildAlt = false;     // rebuild_alternate: left / right drawn on alternate frames   // rebuild_debug_view: tint the pixels the drawn eye could not see
 } M;
 vrkit::menu::Placement g_place;
 bool g_ok = false;
@@ -96,7 +97,8 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     vrkit::SetLog([](const char* m) { LOGI("%s", m); });
     Config& c = G().cfg;
     M.vrMode = c.GetStr("vr_mode", "stereo");
-    M.rebuildDebug = c.GetInt("rebuild_debug_view", 0) != 0;
+    M.rebuildDebug = c.GetBool("rebuild_debug_view", false);
+    M.rebuildAlt = c.GetBool("rebuild_alternate", false);
     M.worldScale = c.GetFloat("world_scale", 1.0f);
     M.latency = c.GetInt("pose_latency_frames", 1);
     M.level = c.GetBool("level_camera", true);
@@ -149,6 +151,10 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
                              "depth: much faster, but edges of near objects can show small artifacts. Needs DLSS.\n"
                              "head: one image, head tracked. flat: virtual screen. F8 cycles too.", apply);
     mode.choiceLabels = {"Stereo (3D)", "Stereo Rebuild (faster)", "Head tracked (mono)", "Flat screen"};
+    o.AddBool("View", "rebuild_alternate", "Rebuild: alternate eyes", &M.rebuildAlt,
+              "Stereo Rebuild only. Off: the game draws the left eye every frame, the right eye is always rebuilt.\n"
+              "On: the game draws left and right on alternate frames; the other eye is rebuilt, its gaps filled from\n"
+              "its own previous frame (both eyes get real pixels; some shimmer between the eyes is possible).", apply);
     o.AddFloat("View", "world_scale", "World scale", &M.worldScale, 0.25f, 4.0f, 0.05f, 2,
                "Game metres per real metre. Higher = the world looks smaller, depth stronger.", apply);
     o.AddInt("View", "pose_latency_frames", "Pose latency (frames)", &M.latency, 0, 4, 1,
