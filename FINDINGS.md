@@ -919,3 +919,18 @@ Port of the CDVR 1.4.x "Stereo Rebuild" idea (GOTGVR AER-infill lineage; notes `
   -4 -2 -1 -6 -3 -1 px vs native stereo -4 -2 -1 -7 -3 -1 px; ~4.5 % of right-eye pixels are gap fill (thin outlines at
   foliage / object edges); game frames ~2-3x native stereo on the dev PC (noisy windows). Menu: View > Mode > Stereo
   Rebuild; Debug > Rebuild: tint filled gaps. Not yet tried: gameplay, cutscenes, 5090, Alternate mode.
+
+## 2026-12-06 - Stereo Rebuild Alternate (rebuild_alternate), stage 31
+
+- fbview: drawn eye = build parity (rebuild_alternate) with its own pose / symmetric frustum; the pose ring stores the
+  drawn eye and both eyes' world cameras (ApplyPose(base, eye pose)); `FbViewRebuildFrameForCam` returns them by the
+  DLSS camera. Previous-camera stays "what was rendered last frame" (= the other eye), so the one DLSS context's motion
+  vectors include the eye change (no per-eye DLSS contexts, jitter not synced - each eye sees every other phase).
+- rebuild: cameras from world transforms (double) in the drawn eye's space. Gap order: held image of the rebuilt eye
+  (its last drawn frame, <= 2 frames old) reprojected at the background depth found in the rings (green in the debug
+  view) -> background stretch (blue) -> direction only (purple).
+- Test 182: alternate 1048 / 1049 left / right per 10 s, every rebuilt eye with held infill, 0 stale / failed; in a
+  gameplay alley the disocclusion behind the character in the rebuilt eye comes from its previous frame (~1.9 % of
+  pixels green, 0.5 % blue). Left-every-frame unchanged. Same cost either way (~206-208 fps dev PC).
+- Not done from the CDVR notes: JitterSync (per-eye DLSS histories), smoothing pass, PWM sharpness pulse, seamless
+  infill edges.
