@@ -517,8 +517,9 @@ bool Record(ID3D12GraphicsCommandList* l, ID3D12Resource* drawn, ID3D12Resource*
     l->SetPipelineState(g_resolve);
     l->Dispatch((UINT)((od.Width + 15) / 16), (od.Height + 15) / 16, 1);
     Tr(l, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-    const uint64_t n = ++s_rebuilds;
-    if (n == 1)
+    ++s_rebuilds;
+    static bool s_firstLogged = false;   // (s_rebuilds is reset by the 10 s report)
+    if (!s_firstLogged && (s_firstLogged = true))
         LOGI("rebuild: first rebuilt eye (%llux%u from depth %ux%u; other eye at %.4f %.4f %.4f in the drawn eye's space, near %.3f far %.1f, "
              "tan drawn %.3f %.3f %.3f %.3f rebuilt %.3f %.3f %.3f %.3f)", (unsigned long long)od.Width, od.Height, c.ext[2], c.ext[3],
              k.dP[0], k.dP[1], k.dP[2], c.nearZ, c.farZ, k.sTan[0], k.sTan[1], k.sTan[2], k.sTan[3], k.dTan[0], k.dTan[1], k.dTan[2], k.dTan[3]);
