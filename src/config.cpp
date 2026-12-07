@@ -98,6 +98,8 @@ static const char* kDefaultConfig =
 "# rebuild_alternate 1: the game draws left and right on alternate frames (each eye real every other frame),\n"
 "# 0: left every frame (the right eye always rebuilt).\n"
 "rebuild_alternate = 0\n"
+"# rebuild_dlss_per_eye 1 (with rebuild_alternate): each eye keeps its own DLSS history (DLSS viewport 1 for right-eye frames).\n"
+"rebuild_dlss_per_eye = 0\n"
 "rebuild_debug_view = 0\n"
 "rebuild_gap_search = 96\n"
 "rebuild_depth_tolerance = 0.07\n"

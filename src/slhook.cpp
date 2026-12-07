@@ -21,6 +21,7 @@
 #include "gameguards.h"
 #include "replay.h"
 #include "rebuild.h"
+#include "fbview_rebuild.h"
 #include "globals.h"
 #include "log.h"
 #include "../third_party/minhook/include/MinHook.h"
@@ -118,6 +119,14 @@ static void NoteDepthTag(void* cmd, const SlResourceTag& t) {
     DtRelease(slot.res); slot = d;
     DtRelease(g_depthTagLast.res); g_depthTagLast = d;
 }
+// Stereo Rebuild Alternate with per-eye DLSS (rebuild_dlss_per_eye): each frame's whole DLSS pass (tags, constants,
+// evaluate) goes to the drawn eye's viewport (left 0, right 1), so each eye keeps its own DLSS history. The eye is the
+// frame parity (one tag group per frame in a single-view frame), checked against the frame's camera at the constants.
+static std::atomic<bool> g_rbPerEye{false};
+static std::atomic<uint32_t> g_rbGroups{0}, g_rbPhase{0};
+static std::atomic<int> g_rbCurEye{0};
+static std::atomic<uint64_t> s_rbFix{0}, s_rbVp1{0};
+void SlHookSetRebuildPerEye(bool on) { if (g_rbPerEye.exchange(on) != on) LOGI("sl: stereo rebuild per-eye DLSS %s", on ? "on (right-eye frames = viewport 1)" : "off"); }
 void SlHookSetRebuild(bool on) { if (g_rebuild.exchange(on) != on) LOGI("sl: stereo rebuild depth capture %s", on ? "on" : "off"); }
 static thread_local bool t_grpSplitCounted = false;
 static std::atomic<uint64_t> s_grpSplit{0};
@@ -174,6 +183,7 @@ static int __cdecl Hk_SetTag(const SlViewport& vp, const SlResourceTag* tags, ui
         if (tags[i].bufferType == 0 && tags[i].resource) {   // depth = first tag of a group
             t_grpDepth = tags[i].resource->native;
             NoteDepthTag(cmd, tags[i]);
+            if (g_rbPerEye.load() && vp.value == 0) g_rbCurEye = (int)((g_rbGroups.fetch_add(1) + g_rbPhase.load()) & 1);   // a new frame's DLSS pass
             // stage 16 routed groups by depth texture: on the user's PC the views' depth textures swap every frame (map
             // relearned ~800x / 10 s) -> both evaluates got the same eye, no stereo. Now: routing as before (per call),
             // the group eye only measures how often a group would be SPLIT between the viewports (diagnostic).
@@ -226,6 +236,7 @@ static int __cdecl Hk_SetTag(const SlViewport& vp, const SlResourceTag* tags, ui
         if (r != 0 && g_errLog.load() > 0) { g_errLog--; LOGW("sl: slSetTag(vp 1) failed: %d", r); }
         return r;
     }
+    if (g_rbPerEye.load() && vp.value == 0 && g_rbCurEye.load() == 1) return o_SetTag(Vp(vp, 1), tags, n, cmd);
     return o_SetTag(vp, tags, n, cmd);
 }
 void SlHookSetRightJitter(int mode) {
@@ -284,6 +295,18 @@ static int __cdecl Hk_SetConstants(const void* c, const void* frame, const SlVie
         else if (jm == 2) { f[80] = -f[80]; f[81] = -f[81]; }
         else if (jm == 3) { f[80] = s_prevJit[0]; f[81] = s_prevJit[1]; }
         c = cbuf; s_jitOverride++;
+    }
+    if (g_rbPerEye.load() && vp.value == 0) {
+        // the frame's drawn eye from its camera (the pose ring): corrects the parity if a frame was skipped
+        const float* f = (const float*)((const char*)c + 32);
+        const float cam[6] = {f[86], f[87], f[88], f[95], f[96], f[97]};
+        FbRebuildFrame rf;
+        if (FbViewRebuildFrameForCam(cam, rf) && (rf.drawn & 1) != g_rbCurEye.load()) {
+            g_rbPhase ^= 1; g_rbCurEye = rf.drawn & 1;
+            if (s_rbFix.fetch_add(1) < 10) LOGW("sl: rebuild per-eye DLSS: frame eye corrected to %d by its camera (tags of this frame went to the other viewport)", rf.drawn & 1);
+        }
+        if (g_rbCurEye.load() == 1) return o_SetConstants(c, frame, Vp(vp, 1));
+        return o_SetConstants(c, frame, vp);
     }
     if (g_enabled.load() && vp.value == 0 && nth == 1) {
         SlViewport v1 = Vp(vp, 1); s_constRemapped++;
@@ -351,6 +374,24 @@ static int __cdecl Hk_Evaluate(uint32_t feature, const void* frame, const SlBase
             SlHookEnable(true);
             LOGI("sl: per-eye DLSS back on (retrying viewport 1)");
         }
+    }
+    if (g_rbPerEye.load() && feature == kFeatureDLSS && g_rbCurEye.load() == 1 && g_vpTypeKnown && inputs) {   // rebuild: right-eye frame -> viewport 1
+        if (!g_vp1Options.load() && o_DLSSSetOptions && !g_lastOptions.empty()) {
+            SlViewport v1{}; v1.base.type = g_vpType; v1.base.version = 1; v1.value = 1;
+            int r = o_DLSSSetOptions(v1, g_lastOptions.data());
+            g_vp1Options = true;
+            LOGI("sl: DLSS options applied to viewport 1 for rebuild right-eye frames (result %d)", r);
+        }
+        std::vector<const SlBase*> in(inputs, inputs + n);
+        SlViewport v1{};
+        for (auto& p : in)
+            if (p && memcmp(&p->type, &g_vpType, sizeof(SlGuid)) == 0 && ((const SlViewport*)p)->value == 0) {
+                v1 = *(const SlViewport*)p; v1.base.next = nullptr; v1.value = 1; p = &v1.base;
+            }
+        s_rbVp1++;
+        int r = o_Evaluate(feature, frame, in.data(), n, cmd);
+        if (r != 0 && g_errLog.load() > 0) { g_errLog--; LOGW("sl: rebuild right-eye slEvaluateFeature(vp 1) -> %d", r); }
+        return r;
     }
     if (!g_enabled.load() || feature != kFeatureDLSS || eye != 1 || !g_vpTypeKnown) {
         int r = o_Evaluate(feature, frame, inputs, n, cmd);
@@ -479,7 +520,7 @@ static int __cdecl Hk_DLSSSetOptions(const SlViewport& vp, const void* options) 
     int r = o_DLSSSetOptions(vp, options);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 3) LOGI("sl: slDLSSSetOptions vp %u -> %d (called every view and frame; logged 3x)", vp.value, r);
-    if (vp.value == 0 && g_enabled.load()) {
+    if (vp.value == 0 && (g_enabled.load() || g_rbPerEye.load())) {
         SlViewport v1 = Vp(vp, 1);
         int r1 = o_DLSSSetOptions(v1, options);
         if (r1 != 0 && g_errLog.load() > 0) { g_errLog--; LOGW("sl: slDLSSSetOptions(vp 1) failed: %d", r1); }
@@ -515,6 +556,8 @@ void SlHookEnable(bool on) {
 }
 uint64_t SlHookRemapped() { return s_remapped.load(); }
 void SlHookReport() {
+    if (g_rbPerEye.load()) LOGI("sl: rebuild per-eye DLSS: %llu right-eye evaluates on viewport 1, %llu eye corrections by camera (since start)",
+                                (unsigned long long)s_rbVp1.load(), (unsigned long long)s_rbFix.load());
     fovdlss::Report();
     vrs::Report();
     davg::GameGuardsReport();

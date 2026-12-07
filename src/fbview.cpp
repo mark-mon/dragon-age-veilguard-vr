@@ -61,9 +61,10 @@ static PFN_SetupView  o_Setup;
 
 // ---------------------------------------------------------------- config
 enum class Mode { Flat = 0, Head = 1, Stereo = 2, Rebuild = 3 };   // Rebuild: one view (left eye), right eye rebuilt from depth (rebuild.cpp)
-static std::atomic<int> c_stereoKind{2};
+static std::atomic<int> c_stereoKind{2};   // the per-eye mode F8 returns to (Stereo or Rebuild, from vr_mode)
 static std::atomic<bool> c_rebuildAlt{false};   // rebuild_alternate: draw left / right on alternate frames (else left every frame)
-static std::atomic<uint64_t> g_rbDrawCount{0};   // the per-eye mode F8 returns to (Stereo or Rebuild, from vr_mode)
+static std::atomic<uint64_t> g_rbDrawCount{0};
+static std::atomic<bool> c_rebuildPerEyeDlss{false};   // rebuild_dlss_per_eye (Alternate): each eye its own DLSS history (slhook viewport 1)
 static std::atomic<int> c_mode{(int)Mode::Flat};
 static std::atomic<bool> c_level{true};
 static float c_worldScale = 1.0f;        // game metres per real metre
@@ -161,6 +162,7 @@ static int c_stereoIdx = 1;
 static int c_stereoForceUpdate = 1;   // explicitly run RenderView::update (exe+2A2A8E0) on the appended view          // view index (split-screen slot) for the appended right eye; -1 = same as main        // 0 = copy entry 0, 1 = construct like the engine     // experiment: also call the view registry hooks for the appended view
 static std::mutex g_prevMu;
 static Xf g_prevXf{}; static uint64_t g_prevSerial = 0; static bool g_prevValid = false;
+static Xf g_prevEyeXf[2]{}; static uint64_t g_prevEyeSerial[2] = {}; static bool g_prevEyeValid[2] = {};   // rebuild per-eye DLSS: each eye's last camera
 static std::atomic<uint64_t> g_builds{0}, g_setups{0}, g_applied{0}, g_noPose{0};
 static std::atomic<int> g_dumpArmed{0};
 static std::atomic<int> g_jitLog{0};   // jitter check: builds left to log (viewdump trigger)
@@ -278,7 +280,13 @@ static void __fastcall Hk_Setup(void* entry, uint16_t idx, void* r8, void* cam, 
             // include the head motion. Falls back to the game's previous camera with this head pose.
             {
                 std::lock_guard<std::mutex> l(g_prevMu);
-                if (g_prevValid && t_serial == g_prevSerial + 1) WriteXf(pxf, g_prevXf);
+                if (rebuild && c_rebuildAlt.load() && c_rebuildPerEyeDlss.load()) {
+                    // per-eye DLSS: this eye's history is from its own last frame (two frames ago), so the motion vectors must
+                    // reach back to that camera. (Objects' own motion stays one frame - moving things can trail a little.)
+                    if (g_prevEyeValid[drawn] && t_serial == g_prevEyeSerial[drawn] + 2) WriteXf(pxf, g_prevEyeXf[drawn]);
+                    else WriteXf(pxf, now);
+                    g_prevEyeXf[drawn] = now; g_prevEyeSerial[drawn] = t_serial; g_prevEyeValid[drawn] = true;
+                } else if (g_prevValid && t_serial == g_prevSerial + 1) WriteXf(pxf, g_prevXf);
                 else { Xf pg = ReadXf(pxf); WriteXf(pxf, ApplyPose(ShiftBase(c_level ? Level(pg) : pg), head, c_worldScale)); }
                 g_prevXf = now; g_prevSerial = t_serial; g_prevValid = true;
             }
@@ -500,6 +508,7 @@ static void PollModeKey() {
             c_mode = n;
             SlHookEnable(n == (int)Mode::Stereo && G().cfg.GetBool("stereo_dlss_per_eye", true));
             SlHookSetRebuild(n == (int)Mode::Rebuild);
+            SlHookSetRebuildPerEye(n == (int)Mode::Rebuild && c_rebuildAlt.load() && c_rebuildPerEyeDlss.load());
             ReplaySetMode(n == (int)Mode::Rebuild ? 2 : n == (int)Mode::Stereo && !c_sbs && G().cfg.GetBool("stereo_replay", true) ? 1 : 0);
             LOGI("F8: vr_mode -> %s", n == (int)Mode::Stereo ? "stereo" : n == (int)Mode::Rebuild ? "rebuild" : n == (int)Mode::Head ? "head" : "flat");
         }
@@ -684,6 +693,7 @@ void FbViewApplyConfig() {
     c_mode = m == "flat" ? (int)Mode::Flat : m == "stereo" ? (int)Mode::Stereo : m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Head;
     c_stereoKind = m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Stereo;
     c_rebuildAlt = G().cfg.GetBool("rebuild_alternate", false);
+    c_rebuildPerEyeDlss = G().cfg.GetBool("rebuild_dlss_per_eye", false);
     rebuild::ApplyConfig();
     c_level = G().cfg.GetBool("level_camera", true);
     c_worldScale = G().cfg.GetFloat("world_scale", 1.0f);
@@ -714,6 +724,7 @@ void FbViewApplyConfig() {
     const bool perEye = G().cfg.GetBool("stereo_dlss_per_eye", true);
     SlHookEnable(c_mode.load() == (int)Mode::Stereo && perEye);
     SlHookSetRebuild(c_mode.load() == (int)Mode::Rebuild);
+    SlHookSetRebuildPerEye(c_mode.load() == (int)Mode::Rebuild && c_rebuildAlt.load() && c_rebuildPerEyeDlss.load());
     { fovdlss::Config fc; fc.enabled = G().cfg.GetBool("fov_dlss", true);
       fc.width = G().cfg.GetFloat("fov_dlss_width", 0.6f); fc.height = G().cfg.GetFloat("fov_dlss_height", 0.6f);
       fc.periphDlss = G().cfg.GetBool("fov_dlss_periphery", false);

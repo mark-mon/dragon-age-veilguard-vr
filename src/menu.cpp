@@ -63,7 +63,8 @@ struct MenuCfg {
     bool monoLeft = false;
     int divider = 0;
     bool rebuildDebug = false;
-    bool rebuildAlt = false;     // rebuild_alternate: left / right drawn on alternate frames   // rebuild_debug_view: tint the pixels the drawn eye could not see
+    bool rebuildAlt = false;     // rebuild_alternate: left / right drawn on alternate frames
+    bool rebuildPerEyeDlss = false;   // rebuild_dlss_per_eye   // rebuild_debug_view: tint the pixels the drawn eye could not see
 } M;
 vrkit::menu::Placement g_place;
 bool g_ok = false;
@@ -99,6 +100,7 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     M.vrMode = c.GetStr("vr_mode", "stereo");
     M.rebuildDebug = c.GetBool("rebuild_debug_view", false);
     M.rebuildAlt = c.GetBool("rebuild_alternate", false);
+    M.rebuildPerEyeDlss = c.GetBool("rebuild_dlss_per_eye", false);
     M.worldScale = c.GetFloat("world_scale", 1.0f);
     M.latency = c.GetInt("pose_latency_frames", 1);
     M.level = c.GetBool("level_camera", true);
@@ -155,6 +157,10 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
               "Stereo Rebuild only. Off: the game draws the left eye every frame, the right eye is always rebuilt.\n"
               "On: the game draws left and right on alternate frames; the other eye is rebuilt, its gaps filled from\n"
               "its own previous frame (both eyes get real pixels; some shimmer between the eyes is possible).", apply);
+    o.AddBool("View", "rebuild_dlss_per_eye", "Rebuild: DLSS per eye", &M.rebuildPerEyeDlss,
+              "Alternate eyes only. Off: one DLSS history that follows the drawn eye (it sees the eye change as camera\n"
+              "motion). On: each eye keeps its own DLSS history (as native stereo); camera motion is measured from that\n"
+              "eye's own last frame, but moving characters' motion is still one frame - fast movers can trail.", apply);
     o.AddFloat("View", "world_scale", "World scale", &M.worldScale, 0.25f, 4.0f, 0.05f, 2,
                "Game metres per real metre. Higher = the world looks smaller, depth stronger.", apply);
     o.AddInt("View", "pose_latency_frames", "Pose latency (frames)", &M.latency, 0, 4, 1,
