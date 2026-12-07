@@ -934,3 +934,15 @@ Port of the CDVR 1.4.x "Stereo Rebuild" idea (GOTGVR AER-infill lineage; notes `
   pixels green, 0.5 % blue). Left-every-frame unchanged. Same cost either way (~206-208 fps dev PC).
 - Not done from the CDVR notes: JitterSync (per-eye DLSS histories), smoothing pass, PWM sharpness pulse, seamless
   infill edges.
+
+## 2026-12-06 - Rebuild Alternate per-eye DLSS (rebuild_dlss_per_eye), test 183 (build t183, a91c86a)
+
+- slhook: right-eye frames' whole DLSS pass (SetTag / SetConstants / Evaluate, options copied) on Streamline viewport 1;
+  the frame's eye = depth-tag-group parity, checked at SetConstants against the pose ring by the frame's camera.
+- fbview: previous camera for motion vectors = that eye's own last camera (two frames back). Objects' own motion vectors
+  stay one frame (engine) - fast movers may trail with per-eye on.
+- Test 183: 1048 / 1048 left / right per 10 s, ~1048 viewport-1 evaluates per 10 s, 0 DLSS failures, only 2 eye
+  corrections (both at start-up), eyes normal (L-R 2.8). Shared-history run unchanged. Visual difference needs the
+  headset.
+- Source rule (sharedtools\source_code.txt) adopted: builds\<id>\src\ zips for release_1.0 .. stage31 + t183,
+  source_backup\, tools/stage_testbuild.sh. Pushing to GitHub now needs the user's permission per push.
