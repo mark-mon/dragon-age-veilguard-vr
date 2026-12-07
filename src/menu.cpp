@@ -150,7 +150,8 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     auto& mode = o.AddChoice("View", "vr_mode", "Mode", &M.vrMode, {"stereo", "rebuild", "head", "flat"},
                              "stereo: native per-eye 3D (the game draws both eyes).\n"
                              "rebuild: Stereo Rebuild - the game draws the left eye only and the right eye is rebuilt from its\n"
-                             "depth: much faster, but edges of near objects can show small artifacts. Needs DLSS.\n"
+                             "depth: much faster, but edges of near objects can show small artifacts. Needs DLSS. Switching to it\n"
+                             "from Stereo with the v2 replay engine needs a game restart (head-tracked until then).\n"
                              "head: one image, head tracked. flat: virtual screen. F8 cycles too.", apply);
     mode.choiceLabels = {"Stereo (3D)", "Stereo Rebuild (faster)", "Head tracked (mono)", "Flat screen"};
     o.AddBool("View", "rebuild_alternate", "Rebuild: alternate eyes", &M.rebuildAlt,

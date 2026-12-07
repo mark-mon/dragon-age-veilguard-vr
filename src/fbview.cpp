@@ -692,6 +692,15 @@ void FbViewApplyConfig() {
     std::string m = G().cfg.GetStr("vr_mode", "stereo");
     c_mode = m == "flat" ? (int)Mode::Flat : m == "stereo" ? (int)Mode::Stereo : m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Head;
     c_stereoKind = m == "rebuild" ? (int)Mode::Rebuild : (int)Mode::Stereo;
+    if (m == "rebuild" && strcmp(ReplayEngineName(), "classic") != 0) {
+        // Stereo Rebuild lives in the classic replay engine, and the engine is chosen at start-up: this session runs the
+        // v2 engine (stereo_replay_engine = v2), so rebuild takes effect after a restart (vr_mode = rebuild is saved,
+        // and with it the classic engine is picked). Until then head-tracked mono - never the flat-screen fallback.
+        static int warned = 0;
+        if (warned++ < 3) LOGW("fbview: Stereo Rebuild needs a game restart (this session started with the v2 replay engine) - head-tracked mono until then");
+        c_mode = (int)Mode::Head;
+        c_stereoKind = (int)Mode::Stereo;
+    }
     c_rebuildAlt = G().cfg.GetBool("rebuild_alternate", false);
     c_rebuildPerEyeDlss = G().cfg.GetBool("rebuild_dlss_per_eye", false);
     rebuild::ApplyConfig();

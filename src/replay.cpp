@@ -43,7 +43,7 @@ void ReplayNoteVramPressure() { if (Engine() == 2) replay_v2::ReplayNoteVramPres
 void ReplayForceRecover() { if (Engine() == 2) replay_v2::ReplayForceRecover(); else replay_classic::ReplayForceRecover(); }
 void ReplaySetMode(int mode) {
     if (Engine() == 2) {
-        if (mode == 2) { LOGW("replay: Stereo Rebuild needs the classic engine - restart the game with vr_mode = rebuild (mono until then)"); mode = 0; }
+        if (mode == 2) mode = 0;   // (fbview never asks: rebuild falls back to head mode until a restart picks the classic engine)
         replay_v2::ReplaySetMode(mode);
     } else replay_classic::ReplaySetMode(mode);
 }
