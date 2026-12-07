@@ -956,3 +956,12 @@ Port of the CDVR 1.4.x "Stereo Rebuild" idea (GOTGVR AER-infill lineage; notes `
 - Test 186 (classic): live stereo -> rebuild -> stereo -> rebuild -> stereo in one session works (rebuild 1123 / 1123 and
   1210 / 1211 per 10 s, stereo 527 / 570 replays per 10 s, no errors).
 - Game update 2026-12-07 did not change the exe (0x073b7000 0x6773a30b, cached addresses valid) - test 184.
+
+## 2026-12-07 - live render resolution (t189 490a89f) + frame limit note
+
+- Test 187 (render_resolution_live = 1): 0.6 -> 0.8 -> 0.6 -> 0.8 in game, rebuild and stereo sessions: both eyes fine
+  after every resize. Live is now the default (render_resolution_live = 0 = once per launch); menu render resolution /
+  scale / max height apply live after 1.5 s settle. Test 189 (no key): two resizes per mode, both eyes fine, mod removed.
+- User log 2026-12-07 (5090, rebuild left-every-frame, 1.2x): game_fps_divider 0 -> 70-100 fps uncapped but only 65-89
+  new frames/s reached the 90 Hz headset (uneven); divider 1 -> exactly 900 / 10 s rebuilt and published, smooth.
+  Native stereo in the same session 41-50 fps (divider 2 territory).
