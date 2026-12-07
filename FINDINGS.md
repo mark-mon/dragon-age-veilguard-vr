@@ -946,3 +946,13 @@ Port of the CDVR 1.4.x "Stereo Rebuild" idea (GOTGVR AER-infill lineage; notes `
   headset.
 - Source rule (sharedtools\source_code.txt) adopted: builds\<id>\src\ zips for release_1.0 .. stage31 + t183,
   source_backup\, tools/stage_testbuild.sh. Pushing to GitHub now needs the user's permission per push.
+
+## 2026-12-07 - user test: rebuild picked live with stereo_replay_engine = v2 -> flat screen (fixed, t185 e4f9360)
+
+- User log: config had stereo_replay_engine = v2 (1.0.4 candidate testing); menu switch stereo -> rebuild gave the replay
+  mode 0 and fbview published nothing -> flat-screen fallback. Fix: fbview runs head mode in that case (restart needed;
+  vr_mode = rebuild picks the classic engine at start-up). Test 185: live switch -> "submitting projection (mono)";
+  restart -> classic engine, rebuild 1131 / 1132 per 10 s.
+- Test 186 (classic): live stereo -> rebuild -> stereo -> rebuild -> stereo in one session works (rebuild 1123 / 1123 and
+  1210 / 1211 per 10 s, stereo 527 / 570 replays per 10 s, no errors).
+- Game update 2026-12-07 did not change the exe (0x073b7000 0x6773a30b, cached addresses valid) - test 184.
