@@ -145,7 +145,7 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     M.pacing = c.GetStr("xr_pacing", "game");
     M.swapEyes = c.GetBool("swap_eyes", false);
     M.monoLeft = c.GetBool("left_eye_mono", false);
-    M.divider = c.GetInt("game_fps_divider", 2);
+    M.divider = c.GetInt("game_fps_divider", 1);
     ApplyPlacement();
 
     auto& o = vrkit::Options::Get();
@@ -212,7 +212,9 @@ bool MenuInit(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
                            "game: submit only new game frames (SteamVR sees the real fps; reprojection / motion smoothing).\nheadset: re-send the last frame every headset frame.", apply);
     pc.choiceLabels = {"Game (real fps)", "Headset (always 90)"};
     o.AddInt("Display", "game_fps_divider", "Frame limit (refresh / N)", &M.divider, 0, 4, 1,
-             "0 = off. 2 = half the headset refresh (90 Hz -> 45), 3 = a third (-> 30). For frame generation\n(OFXR-Bridge 2x / 3x, SteamVR motion smoothing): a steady 1/N cadence.", apply);
+             "1 (default) = the headset refresh (90 Hz -> 90 fps), in step with the display. 2 = half (-> 45), 3 = a third (-> 30):\n"
+             "for frame generation (OFXR-Bridge 2x / 3x, SteamVR motion smoothing) when the game cannot hold full refresh.\n"
+             "0 = off (uncapped): judders in VR even at a high fps - frames arrive out of step with the display.", apply);
     o.AddBool("Display", "stereo_dlss_per_eye", "Per-eye DLSS", &M.perEye, "Off: both eyes share one DLSS history (ghosting).", apply);
     o.AddFloat("Display", "lumasharpen", "Sharpen (LumaSharpen)", &M.sharpen, 0.0f, 5.0f, 0.05f, 2,
                "Sharpens the eye images (not the HUD / menu). 0 = off, 0.65 = classic default, up to 5. Live.", apply);

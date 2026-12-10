@@ -5,6 +5,8 @@ that loads next to the game.
 
 - **True 3D:** the engine renders two views per frame. The left eye replays the game's post-processing over its own
   DLSS output. Head tracking is tied to the exact frame each pose was rendered for.
+- **Stereo Rebuild:** the game renders one view per frame and the other eye is rebuilt from its image and depth
+  (left every frame, or alternating eyes, optionally with per-eye DLSS) - roughly 2-3x the frame rate.
 - **Upscalers:** per-eye DLSS through Streamline. FSR and XeSS also work.
 - **HUD and menu:** the HUD sits on its own panel (cutscene letterbox bars removed), and there is a settings menu in
   the headset (hold L3 + R3, or press Insert).
@@ -24,13 +26,14 @@ Full player notes are in [release/README.txt](release/README.txt). They cover:
 - the menu and default settings
 - known issues
 
-**Recommended setup (the defaults):** frame limit 2, i.e. a steady 45 fps at 90 Hz, plus OFXR-Bridge 2x frame
-generation for 90 fps in the headset. Foveated DLSS is on, starting at render scale 1.0. In the game's graphics
+**Recommended setup:** Stereo Rebuild with frame limit 1 (the default: the game held to the headset refresh) for full
+refresh on a strong GPU. Native stereo is much heavier: frame limit 2 (a steady 45 fps at 90 Hz) plus OFXR-Bridge 2x
+frame generation. Foveated DLSS is on, starting at render scale 1.0. In the game's graphics
 settings keep **Post Processing at Low** (Medium and above can white out the left eye and raise VRAM use sharply),
 with Depth of Field, Motion Blur and Vignette off.
 
 **Caveat:** too high a render resolution (roughly above 4300 px of eye height) breaks the left eye and the stereo
-effect. If depth looks wrong, lower the render scale and restart the game.
+effect in native stereo. If depth looks wrong, lower the render scale (it applies live).
 
 ## Game updates
 
